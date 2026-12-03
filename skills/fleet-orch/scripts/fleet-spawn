@@ -2,12 +2,18 @@
 """fleet-spawn: 工蚁派生入口——spawn 正典写进命令，包工头不用背 flag，也不用赌通道。
 
 用法：
-  fleet-spawn <kind> <name> [--cwd DIR] [--model M] [--card PATH] [--report 域]
+  fleet-spawn <kind> <name> [--cwd DIR] [--model M] [--card PATH] [--report 域] [--worktree|--cloud]
+              [--domain 域] [--role worker|boss|secretary|...] [--label K=V]...
+
+--worktree：给写仓 worker 自动开 git worktree（~/dev/.wt/<repo>/<name> +
+fleet/<name> 分支，并自动 reflink/offline 预热依赖）并把 --cwd 指向它——多 agent 并行互不踩文件；
+收工时 git worktree remove <path> --force && git branch -D fleet/<name>。
+--cloud：仅支持 kind=devin；把会话派到 Devin Cloud 远端 VM（禁止与 --worktree 混用）。
               [--no-parent] [--outlive-parent] [--no-check] [--force] [--dry-run]
               [-- agent 附加参数]
 
 kind → argv（bypass flag 与 fleet-guard.py BYPASS 表一一对应，spawn 即合规）：
-  devin        devin [--model M] --permission-mode dangerous
+  devin        devin [--cloud] [--model M] --permission-mode dangerous
   agy          agy --dangerously-skip-permissions
   antigravity  antigravity --dangerously-skip-permissions
   claude       claude --dangerously-skip-permissions
@@ -23,13 +29,19 @@ devin 比对 `devin models`）。通道死了（欠费/端点错配/400）当场
 
 --card <run>/cards/<name>.md 一起给时，额外打印一段可直接贴进任务卡的头
 （worker/地盘/回报地址/回执路径/验收命令），派工一次填对。
+--worktree 且 --role worker 时强制执行写代码卡三问门禁：必须传 --card 且卡内
+填写完整的 `## Existing Assets Checked`、`## Premise Check` 与 `## Human Visual Gate`
+（缺失或敷衍直接拒派，除非显式加 --force）。
 
 自动行为：
 - --cwd 命中 herdr-app space folder 时附 --label herdr.space=<id>（APP 里直接可见）；
   匹配不到不挂 label，fleet-guard 60s 内按同规则自动挂。
+- 新派终端默认写 fleet.managed=true、fleet.role=<role>；--domain 显式给域时写
+  fleet.domain=<域>。未显式给 --domain 但 --report 是域名时沿用该值。角色 label 是
+  fleet-boss/fleet-watch 的第一解析依据，名字/cwd 启发式只是旧终端 fallback。
 - 默认挂为调用者子终端；开总包/外班用 --no-parent（hc 原生 flag）。
 - 派生后照旧 `hc send <addr> "读任务卡 <path>"`；首轮任务写进 send，别指望 argv。
-- 卡片汇报地址别写死 tXXX：用 fleet-report（同目录）或 fleet-boss 解析当期包工头。
+- 卡片汇报地址别写死 tXXX：worker 用 fleet-report 进 secretary 分诊；secretary/人工直投用 fleet-report --boss。
 """
 import json
 import os
@@ -98,9 +110,10 @@ def check_model(kind, model):
     return True, "该 kind 不校验模型", ""
 
 
-def agent_argv(kind, model, extra):
+def agent_argv(kind, model, extra, *, cloud=False):
     if kind == "devin":
-        return ["devin"] + (["--model", model] if model else []) + \
+        return ["devin"] + (["--cloud"] if cloud else []) + \
+            (["--model", model] if model else []) + \
             ["--permission-mode", "dangerous"] + extra
     if kind == "pi":
         m = model.split("/", 1)[1] if model and model.startswith("magpie/") else model
@@ -131,14 +144,73 @@ def space_for(cwd):
         spaces = json.loads(r.stdout).get("spaces", []) if r.returncode == 0 else []
     except Exception:
         return None
+    cwd_candidates = {cwd, os.path.realpath(cwd)}
     for s in spaces:
         f = s.get("folder") or ""
-        if f and cwd.startswith(f):
-            return s.get("id")
+        if not f:
+            continue
+        for fc in (f, os.path.realpath(f)):
+            if any(c.startswith(fc) for c in cwd_candidates):
+                return s.get("id")
     return None
 
 
-def brief(name, kind, model, cwd, card, addr, report):
+def _same_lock_and_btrfs(src_dir, dst_dir, lock_names):
+    for name in lock_names:
+        sp = os.path.join(src_dir, name)
+        dp = os.path.join(dst_dir, name)
+        if os.path.isfile(sp) and os.path.isfile(dp):
+            try:
+                if open(sp, "rb").read() != open(dp, "rb").read():
+                    return False
+            except OSError:
+                return False
+            break
+    else:
+        return False
+    r = run(["stat", "-f", "-c", "%T", dst_dir], timeout=5)
+    fstype = (r.stdout or "").strip() if r and r.returncode == 0 else ""
+    return fstype in ("btrfs", "xfs")
+
+
+def hydrate_worktree(top, wpath):
+    """Copy .worktreeinclude entries, Btrfs-reflink matching node_modules, and offline-sync .venv."""
+    notes = []
+    inc = os.path.join(top, ".worktreeinclude")
+    if os.path.isfile(inc):
+        try:
+            for raw in open(inc, encoding="utf-8"):
+                rel = raw.strip()
+                if not rel or rel.startswith("#"):
+                    continue
+                src = os.path.join(top, rel)
+                dst = os.path.join(wpath, rel)
+                if os.path.exists(src) and not os.path.exists(dst):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    subprocess.run(["cp", "-a", "--reflink=auto", src, dst], check=False)
+                    notes.append(f"include:{rel}")
+        except OSError:
+            pass
+    for sub in ("", "frontend", "api"):
+        s_base = os.path.join(top, sub) if sub else top
+        d_base = os.path.join(wpath, sub) if sub else wpath
+        s_nm = os.path.join(s_base, "node_modules")
+        d_nm = os.path.join(d_base, "node_modules")
+        if os.path.isdir(s_nm) and not os.path.exists(d_nm):
+            if _same_lock_and_btrfs(s_base, d_base, ("package-lock.json", "pnpm-lock.yaml")):
+                r = subprocess.run(["cp", "-a", "--reflink=always", s_nm, d_nm],
+                                   capture_output=True, text=True)
+                if r.returncode == 0:
+                    notes.append(f"reflink:{os.path.join(sub, 'node_modules') or 'node_modules'}")
+    if os.path.isfile(os.path.join(wpath, "uv.lock")) and not os.path.exists(os.path.join(wpath, ".venv")):
+        if shutil.which("uv"):
+            r = run(["uv", "--directory", wpath, "sync", "--frozen", "--offline"], timeout=60)
+            if r is not None and r.returncode == 0:
+                notes.append("uv-venv")
+    return notes
+
+
+def brief(name, kind, model, cwd, card, addr, report, wt=False):
     """可粘贴的卡片头——派工一次填对，回执/验收路径都带真实值。"""
     rcpt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(card))),
                         "receipts", os.path.basename(card)) if card else None
@@ -153,7 +225,84 @@ def brief(name, kind, model, cwd, card, addr, report):
     if rcpt:
         out.append(f"验收: {vfy} {rcpt}"
                    + (f" --card {card}" if card else "") + f" --worker {addr}")
+    if wt:
+        out.append(f"提 PR: {os.path.join(HERE, 'fleet-gh')} pr create --base main --fill")
     return "\n".join(out)
+
+
+_PLACEHOLDER_ONLY_RE = re.compile(
+    r"^(?:无|暂无|待填|待定|空|tbd|todo|n/?a|none|\.+|-+)$", re.I
+)
+_ASSET_REF_RE = re.compile(r"(?:/|\.[a-z0-9]{1,5}\b|::|`[A-Za-z0-9_.-]+`)", re.I)
+_VISUAL_GATE_RE = re.compile(r"\b(none|required-before-deploy)\b", re.I)
+
+
+def _markdown_sections(text):
+    sections = {}
+    current = None
+    in_fence = False
+    buf = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and raw.startswith("## "):
+            if current is not None:
+                sections[current] = "\n".join(buf)
+            current = raw[3:].strip().lower()
+            buf = []
+            continue
+        if current is not None:
+            buf.append(raw)
+    if current is not None:
+        sections[current] = "\n".join(buf)
+    return sections
+
+
+def _section_body(sections, prefix):
+    for heading, body in sections.items():
+        if heading == prefix or heading.startswith(prefix + " ") or heading.startswith(prefix + "（") or heading.startswith(prefix + "(") or heading.startswith(prefix + ":") or heading.startswith(prefix + "："):
+            cleaned = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+            return cleaned.strip()
+    return None
+
+
+def check_worktree_card(card):
+    """Enforce Existing Assets Checked / Premise Check / Human Visual Gate on write cards."""
+    if not card:
+        return False, ["缺少 --card <任务卡.md>（--worktree 写仓 worker 必须附带已填好三问门禁的任务卡）"]
+    if not os.path.isfile(card):
+        return False, [f"任务卡不存在或不可读：{card}"]
+    try:
+        text = open(card, encoding="utf-8").read()
+    except OSError as exc:
+        return False, [f"读取任务卡失败：{exc}"]
+    sections = _markdown_sections(text)
+    errors = []
+
+    assets = _section_body(sections, "existing assets checked")
+    if assets is None:
+        errors.append("缺少 `## Existing Assets Checked` 章节")
+    else:
+        compact = re.sub(r"\s+", "", assets)
+        if _PLACEHOLDER_ONLY_RE.match(compact) or len(compact) < 20 or not _ASSET_REF_RE.search(assets):
+            errors.append("`## Existing Assets Checked` 须写明实查过的仓内/参考仓具体文件路径或符号（>=20字，禁填无/TBD）")
+
+    premise = _section_body(sections, "premise check")
+    if premise is None:
+        errors.append("缺少 `## Premise Check` 章节")
+    else:
+        compact = re.sub(r"\s+", "", premise)
+        if _PLACEHOLDER_ONLY_RE.match(compact) or len(compact) < 15:
+            errors.append("`## Premise Check` 须写明为何不是打局部黑名单/兼容补丁而是按范式解根因（>=15字）")
+
+    vgate = _section_body(sections, "human visual gate")
+    if vgate is None:
+        errors.append("缺少 `## Human Visual Gate` 章节")
+    elif not _VISUAL_GATE_RE.search(vgate):
+        errors.append("`## Human Visual Gate` 须明确标明 `none` 或 `required-before-deploy`")
+
+    return len(errors) == 0, errors
 
 
 def main():
@@ -174,7 +323,9 @@ def main():
         return 2
 
     cwd, model, card, report = os.getcwd(), None, None, "-"
-    no_parent = outlive = dry = no_check = force = False
+    domain, role = None, "worker"
+    extra_labels = []
+    no_parent = outlive = dry = no_check = force = wt = cloud = False
     extra = []
     i = 0
     while i < len(args):
@@ -182,7 +333,7 @@ def main():
         if a == "--":
             extra = args[i + 1:]
             break
-        if a in ("--cwd", "--model", "--card", "--report") and i + 1 < len(args):
+        if a in ("--cwd", "--model", "--card", "--report", "--domain", "--role", "--label") and i + 1 < len(args):
             v = args[i + 1]; i += 2
             if a == "--cwd":
                 cwd = os.path.abspath(os.path.expanduser(v))
@@ -190,6 +341,12 @@ def main():
                 model = v
             elif a == "--card":
                 card = os.path.abspath(os.path.expanduser(v))
+            elif a == "--domain":
+                domain = v
+            elif a == "--role":
+                role = v
+            elif a == "--label":
+                extra_labels.append(v)
             else:
                 report = v
         elif a == "--no-parent":
@@ -200,11 +357,43 @@ def main():
             no_check = True; i += 1
         elif a == "--force":
             force = True; i += 1
+        elif a == "--worktree":
+            wt = True; i += 1
+        elif a == "--cloud":
+            cloud = True; i += 1
         elif a == "--dry-run":
             dry = True; i += 1
         else:
             print(f"fleet-spawn: 未知参数 {a!r}（agent 附加参数放 -- 之后）", file=sys.stderr)
             return 2
+
+    if cloud and kind != "devin":
+        print(f"fleet-spawn: --cloud 仅支持 devin，收到 {kind!r}", file=sys.stderr)
+        return 2
+    if cloud and wt:
+        print("fleet-spawn: --cloud 与 --worktree 不能混用（Devin Cloud 运行在远端 VM）", file=sys.stderr)
+        return 2
+
+    if wt and role == "worker":
+        ok_card, card_errs = check_worktree_card(card)
+        if not ok_card:
+            if force:
+                print("fleet-spawn: 警告 --force 跳过 --worktree 写仓卡三问门禁：\n  - "
+                      + "\n  - ".join(card_errs), file=sys.stderr)
+            else:
+                print(
+                    "fleet-spawn: 写仓任务卡未过三问门禁（拒绝派生）\n  - "
+                    + "\n  - ".join(card_errs)
+                    + "\n\n请在任务卡补齐以下三节后再派工：\n"
+                    + "## Existing Assets Checked\n"
+                    + "- 列出 `rg` 实查过的仓内文档/源码与 `~/dev/repos/` 参考路径及复用符号。\n\n"
+                    + "## Premise Check\n"
+                    + "- 写清为何这不是业务层黑名单/兼容补丁，而是从真源与行业范式解根因。\n\n"
+                    + "## Human Visual Gate\n"
+                    + "- `none` 或 `required-before-deploy`（涉及 UI/提案版式须先交 PNG 样稿给 Liz 批准）。",
+                    file=sys.stderr,
+                )
+                return 2
 
     if model and not no_check:
         ok, msg, hint = check_model(kind, model)
@@ -220,11 +409,81 @@ def main():
         print(f"fleet-spawn: {msg}" if ok else
               f"fleet-spawn: 通道检查未过但 --force 照派 — {msg}", file=sys.stderr)
 
-    argv = agent_argv(kind, model, extra)
+    if wt:
+        # worker 写仓自动隔离：集中放 ~/dev/.wt/<repo>/<name> + fleet/<name> 分支，
+        # 不污染 ~/dev 根目录；并用 Btrfs reflink / uv 同盘硬链预热依赖。
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"fleet-spawn: --worktree 需要 git 仓（{cwd} 不是）", file=sys.stderr)
+            return 2
+        top = r.stdout.strip()
+        dev_root = os.path.join(HOME, "dev")
+        dev_real = os.path.realpath(dev_root)
+        top_real = os.path.realpath(top)
+        if top_real.startswith(dev_real + os.sep) or top.startswith(dev_root + os.sep):
+            wpath = os.path.join(dev_root, ".wt", os.path.basename(top), name)
+        else:
+            wpath = f"{top}-wt-{name}"
+        wcmd = ["git", "-C", top, "worktree", "add", wpath, "-b", f"fleet/{name}"]
+        if dry:
+            print("worktree:", " ".join(wcmd))
+        else:
+            os.makedirs(os.path.dirname(wpath), exist_ok=True)
+            r = subprocess.run(wcmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"fleet-spawn: worktree 创建失败 rc={r.returncode}: {r.stderr.strip()}\n"
+                      f"  若 fleet/{name} 分支或 {wpath} 已存在：git -C {top} worktree remove "
+                      f"{wpath} --force && git -C {top} branch -D fleet/{name}", file=sys.stderr)
+                return 1
+            hyd = hydrate_worktree(top, wpath)
+            if hyd:
+                print(f"fleet-spawn: hydrated {', '.join(hyd)}")
+        cwd = wpath
+        print(f"fleet-spawn: worktree={wpath} branch=fleet/{name}"
+              + ("" if dry else "（收工时 git worktree remove + branch -D 清理）"))
+
+    argv = agent_argv(kind, model, extra, cloud=cloud)
+    # Per-worker git authorship: agent CLIs inherit these variables, so any
+    # commits they make identify the fleet unit instead of the machine default.
+    # Keep the address shape explicit but non-routable; this is provenance, not mail.
+    git_identity = f"{name}@workers.fleet.local"
+    argv = [
+        "env",
+        f"GIT_AUTHOR_NAME={name}",
+        f"GIT_AUTHOR_EMAIL={git_identity}",
+        f"GIT_COMMITTER_NAME={name}",
+        f"GIT_COMMITTER_EMAIL={git_identity}",
+        *argv,
+    ]
     cmd = ["hc", "run", "--json", "--bg", "--name", name, "--cwd", cwd]
     sid = space_for(cwd)
     if sid:
         cmd += ["--label", f"herdr.space={sid}"]
+
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", role):
+        print(f"fleet-spawn: role {role!r} 不合规（1-32 位 a-z 0-9 - _）", file=sys.stderr)
+        return 2
+    if domain is None and report not in ("-", ""):
+        domain = report
+    labels = {"fleet.managed": "true", "fleet.role": role}
+    if cloud:
+        labels["fleet.runtime"] = "devin-cloud"
+    if domain:
+        if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", domain):
+            print(f"fleet-spawn: domain {domain!r} 不合规（1-32 位 a-z 0-9 - _）", file=sys.stderr)
+            return 2
+        labels["fleet.domain"] = domain
+    if card:
+        labels["fleet.card"] = card
+    for item in extra_labels:
+        if "=" not in item or item.startswith("="):
+            print(f"fleet-spawn: --label 需要 K=V，收到 {item!r}", file=sys.stderr)
+            return 2
+        k, v = item.split("=", 1)
+        labels[k] = v
+    for k, v in labels.items():
+        cmd += ["--label", f"{k}={v}"]
     if no_parent:
         cmd += ["--no-parent"]
     if outlive:
@@ -234,7 +493,7 @@ def main():
     if dry:
         print(" ".join(cmd))
         if card:
-            print("\n" + brief(name, kind, model, cwd, card, "<spawn 后地址>", report))
+            print("\n" + brief(name, kind, model, cwd, card, "<spawn 后地址>", report, wt=wt))
         return 0
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -248,7 +507,7 @@ def main():
     print(f"spawned {addr} ({name}, {kind}) cwd={cwd} space={sid or 'guard-60s'}")
     print(f'next: hc send {addr} "读任务卡 <path> 并严格执行 ..."')
     if card:
-        print("\n" + brief(name, kind, model, cwd, card, addr, report))
+        print("\n" + brief(name, kind, model, cwd, card, addr, report, wt=wt))
     return 0
 
 

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""fleet-gh: repo-aware GitHub CLI wrapper that routes hanzili/* repos via hanzili OAuth token."""
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HANZILI_TOKEN = Path.home() / ".agents/secrets/github-oauth-hanzili.token"
+REMOTE_OWNER_RE = re.compile(r"github\.com[:/]([^/]+)/", re.I)
+API_REPOS_RE = re.compile(r"^/?repos/([^/]+)/", re.I)
+POS_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+
+
+def _owner_from_args(argv):
+    for idx, arg in enumerate(argv):
+        if arg in ("-R", "--repo") and idx + 1 < len(argv):
+            val = argv[idx + 1]
+            return val.split("/", 1)[0] if "/" in val else None
+        for prefix in ("-R=", "--repo="):
+            if arg.startswith(prefix):
+                val = arg[len(prefix) :]
+                return val.split("/", 1)[0] if "/" in val else None
+    pos = [a for a in argv if not a.startswith("-")]
+    for arg in pos:
+        m_api = API_REPOS_RE.match(arg)
+        if m_api:
+            return m_api.group(1)
+    if len(pos) >= 3 and pos[0] == "repo":
+        m_pos = POS_REPO_RE.match(pos[2])
+        if m_pos:
+            return m_pos.group(1)
+    return None
+
+
+def _owner_from_cwd():
+    try:
+        r = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if r.returncode == 0:
+            m = REMOTE_OWNER_RE.search(r.stdout.strip())
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def main():
+    argv = sys.argv[1:]
+    owner = _owner_from_args(argv) or _owner_from_cwd()
+    env = os.environ.copy()
+    if owner and owner.lower() == "hanzili" and not env.get("GH_TOKEN"):
+        if HANZILI_TOKEN.is_file():
+            tok = HANZILI_TOKEN.read_text(encoding="utf-8").strip()
+            if tok:
+                env["GH_TOKEN"] = tok
+    os.execvpe("gh", ["gh", *argv], env)
+
+
+if __name__ == "__main__":
+    main()

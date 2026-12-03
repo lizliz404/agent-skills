@@ -195,7 +195,16 @@ def main(argv):
         print(f"{mark(True)} hc          server up（live {len(terms)} / 记录 {known}）")
 
     # 2) watcher + env 契约
+    # /proc/<pid>/environ 是 spawn 时快照；watcher 每轮热载 fleet.env——文件值压过 environ 才是实况
     pid, env = watchdog_env()
+    try:
+        for _line in open(os.path.join(HERE, "fleet.env")):
+            _line = _line.strip()
+            if _line and not _line.startswith("#") and "=" in _line:
+                _k, _v = _line.split("=", 1)
+                env[_k] = _v.strip('"')
+    except OSError:
+        pass
     fdir = env.get("FLEET_DIR") or "/home/liz/radar-run/fleet"
     if not pid:
         print(f"{mark(False)} watcher     没在跑——状态变化不会通知任何人"
@@ -206,27 +215,47 @@ def main(argv):
               f"EXCLUDE={env.get('EXCLUDE') or '(无)'}")
         m = env.get("FLEET_BOSS_MAP") or ""
         if not m:
-            print(f"{mark(True, warn=True)} FLEET_BOSS_MAP 未设——多域时所有通知落同一个 boss")
+            print(f"{mark(True)} FLEET_BOSS_MAP 空——目标形态：所有 watcher/guard 告警先进 standing secretary 分诊")
         else:
+            bad_pairs = [pair for pair in m.split(";") if "=" not in pair or not pair.rsplit("=", 1)[0].strip() or not pair.rsplit("=", 1)[1].strip()]
+            if bad_pairs:
+                print(f"{mark(False)} map syntax    malformed pairs: {' | '.join(bad_pairs)[:120]}")
+                fatal += 1
             for pair in m.split(";"):
                 if "=" not in pair:
                     continue
                 pre, addr = pair.rsplit("=", 1)
+                pre, addr = pre.strip(), addr.strip()
                 alive = any(t.get("address") == addr for t in terms)
-                print(f"{mark(alive, warn=not alive)} map {pre} → {addr}"
-                      + ("" if alive else "（该地址不 live，通知会静默丢）"))
+                print(f"{mark(alive, warn=True)} legacy-map {pre} → {addr}"
+                      + ("" if alive else "（该地址不 live；且 map 已非目标设计，建议清空）"))
 
-    # 3) fleet-boss 解析（每个域一次）
-    domains = []
-    for pair in (env.get("FLEET_BOSS_MAP") or "").split(";"):
-        if "=" in pair:
-            domains.append(os.path.basename(pair.rsplit("=", 1)[0].rstrip("/")))
-    for d in dict.fromkeys(domains) or []:
-        r = sh([os.path.join(HERE, "fleet-boss"), d], timeout=25)
+    active_domain = os.path.basename((fdir or "").rstrip("/")) if fdir else ""
+    if active_domain and active_domain not in (".", "fleet-orch"):
+        r = sh([os.path.join(HERE, "fleet-boss"), active_domain], timeout=25)
         addr = (r.stdout or "").strip() if r and r.returncode == 0 else ""
-        print(f"{mark(bool(addr))} boss {d:<10} {addr or '解析失败（域内无 *boss* 终端）'}")
+        print(f"{mark(bool(addr))} boss {active_domain:<10} {addr or '解析失败（活动域无 boss/control 终端）'}")
         if not addr:
             fatal += 1
+    r = sh([os.path.join(HERE, "fleet-boss"), "--name", "secretary", "."], timeout=25)
+    secretary = (r.stdout or "").strip() if r and r.returncode == 0 else ""
+    print(f"{mark(bool(secretary))} secretary   {secretary or '解析失败'}")
+    if not secretary:
+        fatal += 1
+
+    card = os.path.join(HERE, "cards", "secretary.md")
+    print(f"{mark(os.path.isfile(card))} secretary卡 {card if os.path.isfile(card) else '缺失：heartbeat 提示词没有有效合同'}")
+    if not os.path.isfile(card):
+        fatal += 1
+
+    ev = sh(["hc", "events", "--help"], timeout=10)
+    ev_ok = bool(ev and ev.returncode == 0 and "--json" in (ev.stdout or ""))
+    print(f"{mark(ev_ok)} hc events   {'available' if ev_ok else 'missing——下一代 watcher 无法事件驱动'}")
+    if not ev_ok:
+        fatal += 1
+
+    if pid:
+        print(f"{mark(True, warn=True)} watcher模式 legacy watchdog.sh polling；fleet-watch.py 已作为下一代待命，切换需批准")
 
     # 4) magpie 网关 + 通道
     base, _ = pi_provider()
@@ -273,8 +302,20 @@ def main(argv):
         if h["untracked"]:
             print(f"   未跟踪     {' '.join(h['untracked'][:6])}")
         if warn:
-            print(f"   落位       一次性产物进 <域>-YYYY-MM-DD/{{cards,receipts}}，"
+            print(f"   落位       一次性产物进 <域>/{{cards,receipts}}（live 仓按域固定不带日期），"
                   f"历史散件进 _archived/；别落仓库根")
+
+    # 7) ~/dev 工作区卫生（dev-wheel doctor）
+    dw = os.path.join(HOME, ".local", "bin", "dev-wheel")
+    if os.path.isfile(dw) and os.access(dw, os.X_OK):
+        r = sh([dw, "doctor", "--brief"], timeout=15)
+        if r is not None:
+            ok_dev = r.returncode == 0
+            line = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else "ok"
+            print(f"{mark(True, warn=not ok_dev)} dev卫生     {line}")
+            if not ok_dev and (r.stdout or "").strip():
+                for extra_line in (r.stdout or "").strip().splitlines()[1:5]:
+                    print(f"   {extra_line}")
 
     print(f"\n{'退出码 0：全绿' if fatal == 0 else f'退出码 {min(fatal, 1)}：{fatal} 项致命'}")
     return 1 if fatal else 0

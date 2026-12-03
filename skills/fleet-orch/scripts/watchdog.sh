@@ -2,7 +2,7 @@
 # fleet watcher（通用，不限夜班）：状态迁移时 hc send 通知 FLEET_BOSS；每 10 分钟快照进 status.log
 #
 # env 契约：
-#   FLEET_DIR   盘面目录，默认 /home/liz/radar-run/fleet；npd 班次传 npd-loop-YYYY-MM-DD/
+#   FLEET_DIR   盘面目录，默认 /home/liz/radar-run/fleet；域仓按域固定不带日期（如 npd/），不随班轮换
 #   FLEET_BOSS     默认通知端点（hc 地址）；不设则只落日志不发消息
 #   FLEET_BOSS_MAP 分群路由 "cwd前缀=hc地址;..."：t* 迁移/消失通知按终端 cwd 最长前缀投递，
 #                  未命中回落 FLEET_BOSS；job/tmux/reports/guard 等全局项只走 FLEET_BOSS。
@@ -26,6 +26,27 @@ touch "$STATE"
 snap=0
 # EXCLUDE 归一化成空格串：消失项检查跳过被排终端（换 EXCLUDE 不再误报 gone）
 EXCL=" $(printf '%s' "${EXCLUDE:-}" | tr -s '[:space:],' ' ') "
+
+# env 热加载：fleet.env 换班只改文件不用重启 watcher——mtime 变了下轮就重 source。
+# FLEET_ENV_FILE 未设时自动用脚本旁的 fleet.env；文件有语法错旧 env 保留，loop 不死。
+ENV_FILE="${FLEET_ENV_FILE:-$(dirname "$0")/fleet.env}"
+env_mtime() { stat -c %Y "$ENV_FILE" 2>/dev/null || echo 0; }
+env_last=$(env_mtime)
+reload_env() {
+  local mt; mt=$(env_mtime)
+  [ "$mt" = "$env_last" ] && return 0
+  [ -r "$ENV_FILE" ] || return 0
+  # 先子壳试 source：语法错则保留旧 env，loop 不死；过了再主壳应用
+  if ( set -a; . "$ENV_FILE"; set +a ) 2>/dev/null; then
+    set -a; . "$ENV_FILE"; set +a
+    env_last=$mt
+    EXCL=" $(printf '%s' "${EXCLUDE:-}" | tr -s '[:space:],' ' ') "
+    FLEET="${FLEET_DIR:-$FLEET}"
+    STATE=$FLEET/notify-state.txt; LOG=$FLEET/status.log
+    touch "$STATE" 2>/dev/null || true
+    echo "$(date '+%m-%d %H:%M:%S') ENV-RELOAD $ENV_FILE (FLEET_BOSS=${FLEET_BOSS:-none})" >> "$LOG"
+  fi
+}
 
 notify() {
   # $1=消息 $2=终端 cwd（可选）：FLEET_BOSS_MAP 最长前缀命中投递，否则回落 FLEET_BOSS；
@@ -53,6 +74,7 @@ notify() {
 }
 
 while true; do
+  reload_env
   now=$FLEET/.cur-state
   : > "$now"
   # 1) herdr-core 终端状态（跳过无 status 的纯 shell 和自己）

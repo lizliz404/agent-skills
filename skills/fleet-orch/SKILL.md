@@ -93,7 +93,7 @@ consumer: **who needs to find it later, and where will they look?**
   size and whether it must sync, not by default.
 - **Content deliverables Liz will consume** (口播稿, articles, drafts, social
   copy): the artifact's only home is the writing project —
-  `~/dev/repos/thinkerdoerprompter/writing/YYYY-MM-DD/<slug>/` (spoken scripts
+  `~/thinkerdoerprompter/writing/YYYY-MM-DD/<slug>/` (spoken scripts
   follow `video-script-conversion` Step 8 + `writing/AGENTS.md` frontmatter).
   The receipt carries a pointer line, never the deliverable itself (w37c,
   2026-11-22: a full 口播稿 shipped only as a fleet receipt; Liz's standing
@@ -166,20 +166,74 @@ before asking Liz to repeat old context; do not load the full fleet history.
    relevant acceptance path. Record **verified** or the exact unmet check; route
    failures back within scope. A local draft is not shipped, a URL 200 is not
    usable behavior. Don't resend an already accepted result after another wake.
+   **`done` ≠ 交付：** also verify publication — the worker's worktree has no
+   uncommitted changes and its branch/main has no unpushed commits
+   (`git status --porcelain`, `git log origin/<ref>..<ref>`). Unpublished output
+   is unfinished work, not a deliverable; route it back like any unmet check.
 6. **Continue or park:** reuse owned capacity only for valuable authorized work.
    Log the next event/checkpoint or "executable queue empty". Tell Liz only a
    useful verified result, an actionable question, or a material failure; batch
    routine transitions into the canonical summary. No new work just to stay busy.
+
+## The Secretary — a permanent triage terminal so bosses stay unbothered
+
+A fleet with several domains generates a steady trickle of transitions,
+guard alerts and watch-script pings. Routing all of that into a boss burns its
+attention on noise; routing it to nobody loses real failures. The pattern is a
+single **always-on secretary terminal** between the watchers and every boss —
+a no-parent agent whose job is to digest, verify, and only escalate real events.
+Established 2026-11-21 after `npd-secretary-v2` (t2hh) proved the role across a
+multi-week refactor program.
+
+**Standing instance:** `secretary` (devin, `--no-parent`, cwd `~`,
+`hc keep` on). Card: `~/fleet-orch/cards/secretary.md`. All pointers lead to it:
+
+- `fleet.env`: `FLEET_BOSS` and the `FLEET_BOSS_MAP` prefixes point at the
+  secretary address, **not** the boss — watchdog transitions and guard alerts
+  reach triage first. Add the secretary's address to `EXCLUDE` so its own
+  transitions don't re-alert it.
+- Watch scripts that alert directly (e.g. `w69-watch.sh`'s `FLEET_BOSS_SELF`)
+  point at the secretary too.
+- A dedicated tmux loop delivers the heartbeat:
+  `while true; do sleep 1200; hc send <secretary> "heartbeat: 按 <card> 执行全局巡检…"; done`
+  in a session named `fleet-heartbeat`. 20 min is the standing interval; keep
+  the card path in the message so card edits don't require loop changes.
+
+**What it does** (contract in the card; this is the shape):
+
+1. **Triage**: digests routine `fleet-notify:`/`fleet-guard:`/watch pings —
+   silent; verifies tails (`hc read <t> | tail -25`) before treating anything as
+   real; learns the domain's known-harmless signatures (e.g. a gate that always
+   fails on a missing-dep collection error is debt, not a regression).
+2. **Heartbeat sweep**: `hc ls` inventory, active-domain TODO/receipts, real
+   worker progress, host vitals — silent unless the escalate list hits.
+3. **Safe cleanup**: strict allowlist only (stale `/tmp` junk), never processes,
+   worktrees, or anything on the protected list.
+4. **Reap workers**: kills terminals only when done + receipt on disk + quiet
+   for a full heartbeat; logs every reap. Protected: bosses, other secretaries,
+   Liz's own terminals, daemons, watchers.
+5. **Escalate**: one line + evidence pointer via `fleet-report <domain>` —
+   dynamic boss resolution, never a hardcoded `tXXX`. Real gate failure, real
+   stuck/dead worker, dead watcher tmux, resource thresholds, or an actionable
+   TODO while that domain's boss is idle/done. Everything else: silent.
+
+**Spinning up or replacing one:** write/refresh the card, `fleet-spawn devin
+secretary --no-parent --cwd ~ --card <card>`, `hc keep <addr>` on, repoint
+`fleet.env` + watch scripts + heartbeat loop to the new address, add it to
+`EXCLUDE`, then `hc send` it the card path. Keep exactly one — two secretaries
+double-report.
 
 ## The disciplines (what actually makes it work)
 
 **Task shape**
 - One worker = one narrow, verifiable deliverable. "窄、可交卷" — never open-ended.
 - Every task names its receipt file and its verification method (test count, DB query, commit hash).
-- Budget/model choices follow the current shift request, never a previous shift's mix. Dispatch all sub-work via `hc run --name <n> --cwd <dir> --bg pi`; no built-in subagents or pane+agent-start bypass. Stop and hand off an old writer before switching runtime; do not pay for two workers on the same files. Layout may group existing terminals without changing Liz's focus.
+- Budget/model choices follow the current shift request, never a previous shift's mix. Dispatch all sub-work via `hc run --name <n> --cwd <dir> --bg pi` (or `fleet-spawn --kind <k>`); no built-in subagents or pane+agent-start bypass. Stop and hand off an old writer before switching runtime; do not pay for two workers on the same files. Layout may group existing terminals without changing Liz's focus.
+- **hc is THE machine-level control plane (doctrine, 2026-11-21):** every real dispatch — worker, sub-worker, swarm arm — runs as an `hc` terminal via `fleet-spawn`/`hc run`, never a harness-built-in subagent channel (agy Swarm plugin, devin/pi native subagents, CLI `task`/`agent` tools). Built-ins are invisible to `hc ls`, carry no bypass-flag audit, die invisibly when the parent context rots or the process exits, and cannot be inspected/nudged/harvested by secretary, fleet-guard or watchdog. hc terminals are machine-visible, cross-harness, corpse-inspectable, and fleet-toolable — that is the entire reason the orch layer exists. agy path is already paved: `fleet-spawn --kind agy` injects `--dangerously-skip-permissions` and satisfies the guard audit. If a harness refuses to run as an hc terminal, drop the seat and report — do not silently fan out inside the harness.
 - Screenshots and recording are not implied by fleet setup; Liz handles captures herself in this shift. Do not manufacture activity for appearances.
 - Finished-but-alive **owned** workers are capacity: reuse them for the next valuable authorized task; no executable work means park, not invent work.
 - Worker context >85% → spawn fresh rather than overload; a cheap new window beats a truncated worker.
+- **Repo-writing workers get `fleet-spawn --worktree`** (2026-11-21): worktree-per-agent is the industry-standard isolation primitive (Conductor/Claude Squad/Kodelyth all do it); ours spawns `<repo>-wt-<name>` + `fleet/<name>` automatically. Skip only for read-only/research workers or single-writer domains — two workers on the same checkout is a race, not parallelism.
 - **Scope fence in every dispatch prompt** (learned 2026-11-05: a video covers worker idled mid-encode, saw `ai-handoff` in `hc ls`, and ran builds inside cfe-app). The fence has three parts, spelled out literally: (a) the one directory/domain the worker may read/write — named paths, everything else off-limits including sibling project repos; (b) `hc ls`, fleet notifications and other workers' task names are observability, never a work queue — do not "help" another line's task; (c) while a long command runs, poll its log/status or wait — idle time is not license to roam, and finishing the card means report+idle, not find-more-work. Foremen must stamp the same fence on their children.
 
 **Trust model — notifications are claims, not truth**
@@ -226,7 +280,7 @@ Full design: `references/proactive-intake.md`. The loop in five lines:
 - The receipt is the dense channel (DSH's async-channel rule): write it at PR-description density — problem, what changed, verification output, evidence links. A status line is not a receipt.
 - Receipts for anything Liz could look at — UI, layout, generated media — link a screenshot or clip path. Prose describes; pixels prove.
 - Separate verified live delivery, local-only changes, diagnostic findings (not fixes), failed/unstarted work, and running services. Attribute older measurements and report verification gaps. Never say "running" without checking it.
-- After an overnight shift, the orchestrator owns one canonical morning summary directly beside the bedtime task instructions: `~/thinkerdoerprompter/notes/daily/YY/MM-DD-morning-summary.md` (real repo `~/dev/repos/thinkerdoerprompter/`; e.g. bedtime `26/11-01.md`, following morning `26/11-02-morning-summary.md`). Do not create a separate operations/morning tree. Update the same file during the day; do not create competing BOSS-SUMMARY/MORNING-REVIEW files. Existing historical files remain linked evidence; no bulk relocation. A `writing/` 24h recap is an editorial draft, not this operational summary.
+- After an overnight shift, the orchestrator owns one canonical morning summary directly beside the bedtime task instructions: `~/thinkerdoerprompter/notes/daily/YY/MM-DD-morning-summary.md` (e.g. bedtime `26/11-01.md`, following morning `26/11-02-morning-summary.md`). Do not create a separate operations/morning tree. Update the same file during the day; do not create competing BOSS-SUMMARY/MORNING-REVIEW files. Existing historical files remain linked evidence; no bulk relocation. A `writing/` 24h recap is an editorial draft, not this operational summary.
 - Structure: 30-second conclusion → usable deliveries → incomplete/failed/unstarted work → ordered next actions and acceptance checks → minimal owner decisions → evidence links. Verify receipt presence, local Git state, relevant live behavior and any numerical totals before writing; exclude contradictory totals rather than repeating them.
 
 ## Common pitfalls (learned the hard way)
@@ -243,23 +297,44 @@ Full design: `references/proactive-intake.md`. The loop in five lines:
 | Killing a worker kills the services it spawned | before interrupt/kill check its child procs and tmux; anything meant to outlive the worker gets its own tmux/systemd, never the agent pane |
 | Worker wanders into another project when its long job idles | scope fence was missing from its prompt; add it, and tell it waiting = poll the job's log, not adopt tasks from `hc ls` |
 
-## Handoff — any agent can take over as boss
+## Handoff — boss rotation protocol (executable, 2026-11-21)
 
-The mechanism is model-agnostic; everything lives in files.
+Boss context rots; rotate before it does, never after. Template:
+`references/handoff-packet-template.md` (distilled from npd HANDOFF-boss18-to-next.md).
 
-1. Save the current task cards/receipts, pending deliveries/questions, last
-   accepted evidence, source modes/cursors, watcher target and next checkpoints.
-   Keep owner decisions separate from executable work; no full-history dump.
-2. Run `hc ls` to identify the replacement boss, then retarget the existing
-   watcher through its normal launch configuration. Have one reporting owner,
-   not two bosses sending duplicate results. Don't patch `notify()` per shift.
-3. The new boss reads this skill and the small handoff packet, follows evidence
-   links as needed, checks real processes/Git/external effects, and revalidates
-   authority before resuming. A human-stopped task stays stopped; no replay of
-   commits, sends or production writes merely because a receipt is missing.
-4. Confirm the new boss has received the packet and a due-check event can reach
-   it before the old boss parks. Files preserve state; they do not provide
-   cloud persistence, crash recovery or an external semantic watchdog.
+**Trigger — any of:**
+- boss context ≥85% (skill rule: >85% spawn fresh; same line for bosses)
+- boss self-declares handoff (quality degrading, quota fuse, runtime switch)
+- secretary heartbeat flags the domain: no substantive progress for 2 cycles
+  while backlog grows → she writes a `proposed` row to `~/fleet-orch/queue.md`
+  naming the domain + evidence. Liz approves; secretary never rotates alone.
+
+**Who writes the packet:** the *outgoing* boss, always — Liz writes nothing.
+Secretary verifies completeness against the template checklist; she never
+ghost-writes. If the outgoing boss dies before writing, the *incoming* boss
+reconstructs the packet from cards/receipts/status.log and secretary's ledger.
+
+**Packet contract** (file `<shift>/HANDOFF-<boss>-to-next.md`):
+live-terminal identity table vs `hc ls` · repo/git SHAs + live-vs-origin drift ·
+external state (CI/deploys/ports) · this shift's delivered receipts · owner's
+standing orders verbatim · ordered next-baton list · landmines/iron rules.
+Keep owner decisions separate from executable work; no full-history dump.
+
+**Rotation steps:**
+1. Outgoing boss writes the packet, then `hc ls` → `fleet-spawn` the replacement
+   boss (name `<domain>-boss-<n+1>`), same scope fence, prompt = "read
+   `references/handoff-packet-template.md` contract + packet at <path>".
+2. Retarget the watcher through `fleet.env` `FLEET_BOSS`/`FLEET_BOSS_MAP`
+   (hot-reloads next watchdog cycle — no restart needed since 2026-11-21).
+   One reporting owner only; never two bosses both receiving NOTIFY.
+3. New boss acks via `fleet-report` to the secretary/old boss: reads this skill
+   + packet, spot-checks 2-3 evidence links (git SHA, live process, receipt
+   file), revalidates authority. A human-stopped task stays stopped; no replay
+   of commits/sends/writes because a receipt is missing.
+4. Secretary verifies: packet file exists, identity table matches `hc ls`,
+   watcher retargeted (NOTIFY lines show new address), new boss acked.
+   Verified → old boss parks (keep terminal for 1 heartbeat, then harvestable).
+   Not verified → `GUARD-ESC` to Liz with the gap.
 
 ## Utility scripts
 

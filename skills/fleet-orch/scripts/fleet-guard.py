@@ -10,10 +10,12 @@
 2) 所有 live agent 终端 argv 审 bypass flag；缺 flag 的一次性打 herdr.alert
    并 hc send 父会话提醒重 spawn（argv 无法运行时改）。无父的视为 Liz 手开，不审。
 3) 卡住检测：status=working 但末 20 行屏（去掉 spinner/计时器/页脚后）连续
-   FLEET_STALL_MIN（默认 20）分钟不变 → 按 cwd 域找当期 boss 报一次。用屏指纹不用
+   FLEET_STALL_MIN（默认 20）分钟不变 → 报一次。legacy 模式按 cwd 域找当期 boss；
+   fleet-watch.py 中央分诊模式（FLEET_GUARD_CENTRAL_SECRETARY=1）一律先投 standing secretary。用屏指纹不用
    turn/status_ms：pi、devin 的 TUI 里 turn 恒为 0、status_ms 全程不刷新，假的。
    上游挂起时 hc 只显示 running，不盯屏就不知道。
-4) 死亡上报：上轮还活着、这轮 finished 且 exit_code≠0 → 报给父会话（worker 崩了
+4) 死亡上报：上轮还活着、这轮 finished 且 exit_code≠0 → 报给父会话（worker 崩了；
+   fleet-watch.py 调用时可设 FLEET_GUARD_SKIP_DEATH=1，由事件 watcher 接管死亡通知
    跟"干完了"在 hc ls 里长得一样，这是区分两者的地方）。
 3/4 都直接 hc send 并写 status.log 的 NOTIFY 行（不走 watchdog 的 notify：那条路只认默认
 boss，跨域会打错收件人；stderr 只给人手跑看）。
@@ -73,7 +75,12 @@ def logline(to, msg):
 
 
 def boss_for(cwd):
-    """按 cwd 域解析当期 boss；解析不到退 FLEET_BOSS。"""
+    """解析告警收件人；中央分诊模式先 standing secretary，legacy 模式先 cwd 域 boss。"""
+    central = os.environ.get("FLEET_GUARD_CENTRAL_SECRETARY") == "1"
+    if central:
+        r = run([os.path.join(HERE, "fleet-boss"), "--name", "secretary", "."])
+        if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+            return r.stdout.strip()
     dom = os.path.basename((cwd or "").rstrip("/"))
     if dom:
         r = run([os.path.join(HERE, "fleet-boss"), dom])
@@ -82,6 +89,9 @@ def boss_for(cwd):
     if os.environ.get("FLEET_BOSS"):
         return os.environ["FLEET_BOSS"]
     r = run([os.path.join(HERE, "fleet-boss"), "--all"])
+    if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+        return r.stdout.strip()
+    r = run([os.path.join(HERE, "fleet-boss"), "--name", "secretary", "."])
     return r.stdout.strip() if r is not None and r.returncode == 0 else ""
 
 
@@ -110,6 +120,33 @@ def screen_sig(addr):
     return hashlib.md5("\n".join(out[-20:]).encode("utf-8", "replace")).hexdigest()
 
 
+def _skip_stall_addrs():
+    """从环境变量与同目录 fleet.env 读取免于卡死告警的终端地址。"""
+    env_vals = {}
+    env_path = os.path.join(HERE, "fleet.env")
+    try:
+        with open(env_path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                if k:
+                    env_vals[k] = v
+    except OSError:
+        pass
+    skip = set()
+    for key in ("EXCLUDE", "FLEET_BOSS_NPD"):
+        for src in (os.environ.get(key, ""), env_vals.get(key, "")):
+            for tok in re.split(r"[\s,]+", src.strip()):
+                if tok:
+                    skip.add(tok)
+    return skip
+
+
 def stall_and_death(terms, get_term):
     """3) 屏不动 4) 非零退出——hc 只报 status，不报"为什么"。"""
     now = int(time.time() * 1000)
@@ -123,6 +160,7 @@ def stall_and_death(terms, get_term):
                 pass
     seen_prev = set(read_lines(SEEN))
     alerted = set(read_lines(STALLED))
+    skip_addrs = _skip_stall_addrs()
     state, seen_now = [], set()
     for t in terms:
         if t.get("state") != "live":
@@ -130,7 +168,7 @@ def stall_and_death(terms, get_term):
         a = t["address"]
         seen_now.add(a)
         name = t.get("name") or a
-        if "boss" in name.lower() or (t.get("status") or "") != "working":
+        if a in skip_addrs or "boss" in name.lower() or (t.get("status") or "") != "working":
             continue
         sig = screen_sig(a)
         if not sig:
@@ -167,6 +205,8 @@ def stall_and_death(terms, get_term):
         pass
 
     # 4) 死亡上报：只看“上轮活着、这轮没了且退出码非零”
+    if os.environ.get("FLEET_GUARD_SKIP_DEATH") == "1":
+        return
     if not seen_prev:
         return
     r = hc("ls", "--all", "--json")

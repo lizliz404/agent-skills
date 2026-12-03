@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""fleet-report: 把一句话汇报投给「当期」包工头——域解析失败也不会静默发空地址。
+"""fleet-report: worker 汇报统一进 standing secretary；显式 --boss 才直投当期域 boss。
 
 为什么不用 `hc send "$(fleet-boss cfe)"`：fleet-boss 解析失败时返回空串，
 hc send "" 只吐 JSON 错误不退出非零，worker 以为报了、boss 什么都没收到。
 这里解析→兜底→发送→回显，失败就退非零，让 worker 的回执里留下"汇报失败"。
 
 用法：
-  fleet-report <域|路径> "<消息>"      正常汇报（域=space名/项目目录名，如 cfe）
-  fleet-report - "<消息>"              域由 cwd 自动推（取 cwd 各段试 fleet-boss）
+  fleet-report <域|路径> "<消息>"      正常 worker 汇报入口：投 standing secretary 分诊
+  fleet-report --boss <域> "<消息>"    secretary/人工确认后直投该域当前 boss
+  fleet-report - "<消息>"              域由 cwd 自动推；仍默认投 secretary 分诊
+  fleet-report -s|--secretary "<消息>" peer/no-parent 直投常驻秘书（同默认入口）
   fleet-report --dry-run <域> "<消息>" 只打印目标地址，不发
-  fleet-report --all "<消息>"          发给全舰队最新的 *boss* 终端（兜底口）
+  fleet-report --all "<消息>"          显式发给全舰队最新的 *boss* 终端（人工兜底口）
 
-解析顺序：fleet-boss <域> → 全域最新 *boss* 终端 → $FLEET_BOSS → 失败退 2。
+解析顺序：worker 默认 standing secretary → fleet-boss <域> → $FLEET_BOSS → 失败退 2；
+        --boss 时反向，先 fleet-boss <域> 再 secretary。不再用「全域最新 boss」自动兜底——
+        多域场景那会把报告错投给别的域；--all 仍可人工显式兜底。
 退出码：0 已投递；2 找不到收件人；3 hc send 失败（地址过期/终端已关）。
 """
 import json
@@ -47,8 +51,19 @@ def resolve_boss(domain):
     return None, None
 
 
+def resolve_secretary():
+    """常驻秘书（standing instance，name=secretary）——peer/no-parent 汇报的落地口。"""
+    r = sh([os.path.join(HERE, "fleet-boss"), "--name", "secretary", "."])
+    if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+        return r.stdout.strip()
+    return None
+
+
 def newest_boss(terms):
-    """兜底：全域名字含 boss 的活终端，取最后创建的（hc ls 不带 created_ms，逐年 hc get）。"""
+    """显式 --all 兜底：委托 fleet-boss --all（它会用真实 hc label 过滤），旧终端退化名字含 boss。"""
+    r = sh([os.path.join(HERE, "fleet-boss"), "--all"])
+    if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+        return r.stdout.strip()
     cands = [t for t in terms if "boss" in (t.get("name") or "").lower()]
     if not cands:
         return None
@@ -80,6 +95,13 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0 if argv else 2
+    direct_boss = False
+    if argv and argv[0] == "--boss":
+        direct_boss = True
+        argv = argv[1:]
+    if not argv:
+        print("fleet-report: 缺域/消息", file=sys.stderr)
+        return 2
     domain, rest = argv[0], argv[1:]
     if not rest:
         print("fleet-report: 缺消息正文", file=sys.stderr)
@@ -88,23 +110,47 @@ def main(argv):
 
     terms = live_terms()
     addr, how = None, None
-    if domain == "--all":
+    if domain in ("-s", "--secretary"):
+        a = resolve_secretary()
+        if a:
+            addr, how = a, "standing secretary"
+    elif domain == "--all":
         addr, how = newest_boss(terms), "全域最新 *boss*"
     elif domain == "-":
-        seg, a = domain_from_cwd()
-        if a:
-            addr, how = a, f"cwd 段 {seg}"
+        if direct_boss:
+            seg, a = domain_from_cwd()
+            if a:
+                addr, how = a, f"cwd 段 {seg}"
+        else:
+            a = resolve_secretary()
+            if a:
+                addr, how = a, "standing secretary（cwd 自动域汇报入口）"
     else:
-        addr, how = resolve_boss(domain)
-        if not addr:
-            addr, how = newest_boss(terms), f"兜底（{domain} 无 boss）"
+        if direct_boss:
+            addr, how = resolve_boss(domain)
+        else:
+            a = resolve_secretary()
+            if a:
+                addr, how = a, f"standing secretary（{domain} 汇报入口）"
 
+    if not addr and direct_boss:
+        a = resolve_secretary()
+        if a:
+            addr, how = a, "兜底秘书（域 boss 不可解析）"
+    if not addr and not direct_boss and domain not in ("-s", "--secretary"):
+        a = resolve_boss(domain)[0]
+        if a:
+            addr, how = a, "兜底域 boss（无 standing secretary）"
+    if not addr and domain == "--all":
+        a = resolve_secretary()
+        if a:
+            addr, how = a, "兜底秘书（--all 无 boss）"
     if not addr:
         env = os.environ.get("FLEET_BOSS")
         if env:
             addr, how = env, "env FLEET_BOSS"
     if not addr:
-        print("fleet-report: 找不到收件人——域内没有名字含 boss 的活终端，也没有 FLEET_BOSS。"
+        print("fleet-report: 找不到收件人——域解析失败、没有 standing secretary，也没有 FLEET_BOSS。"
               "\n  看看 hc ls，或 fleet-report --all / 直接 hc send <地址>", file=sys.stderr)
         return 2
 
