@@ -97,6 +97,8 @@ covers (cream strips "做 FDE" / "难在沟通" + small series chip).
 - Burned first-frame covers overlay frame 0 only; save the transparent overlay
   PNG + design JSON beside the render script.
 
+For **in-timeline** slap-landing stickers and scrap-by-scrap year/number reveals (not static covers), see [map-story-collage/README.md](map-story-collage/README.md); do not stretch `paper_cover.py` into a motion system.
+
 ## Optional local stickers
 
 If the user asks, use a small local code/SVG/PNG library rather than regenerating

@@ -52,12 +52,15 @@ crossfade — never leave bidirectional lines stacked. See composition-kit.md.
 Duration is not a trigger: a 10-minute demo can ship zero inserts; a 1-minute
 clip can earn one.
 
-## Map-story collage (full-frame geography)
+## Paper-sticker collage / year-number reveal
 
-Separate from ASS explanatory compositions. OFF by default.
+Separate from ASS relation diagrams and from static `paper_cover.py` covers. OFF by default.
 
-- OFF: talking-head / screen demo; relation diagrams that fit composition-kit; story that does not move across places; no verified facts/number for the reveal.
-- ON: the viewer's question is geographic motion (purchase, voyage, border, war/trade route) **and** a code-drawn map collage is the clearest picture — see [map-story-collage/README.md](map-story-collage/README.md). Render as its own piece; do not bloat the ASR/cut path.
+- OFF: captions already carry the number; composition-kit diagram fits; no need for paper surface language; clean_review stage.
+- ON (stickers/reveal): a year, price or punch number should **land scrap-by-scrap** on paper chips, or props need slap-landing cut-outs with one accent under-layer — see [map-story-collage/README.md](map-story-collage/README.md) (主要矛盾 = stickers + 年限揭示).
+- ON (full map scaffold): only if the viewer question is also geographic motion; map camera is optional, not required for the sticker craft.
+- Render as its own overlay/pass; do not bloat the ASR/cut path.
+
 
 ## First-frame cover (burned poster frame)
 

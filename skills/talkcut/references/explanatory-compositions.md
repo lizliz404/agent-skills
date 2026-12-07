@@ -14,7 +14,7 @@ sentence is not a useful composition. Inspect the existing frames first.
    and only its matching type and motion references. Use its relation-first layout,
    deletion test and explicit reveal order; retain the current video's approved
    colors, typography and navigation instead of importing a new default skin.
-3. If the story must **fly across a map** (geography/history that moves between places), stop here and load [map-story-collage/README.md](map-story-collage/README.md) instead of forcing an ASS card onto a talking head.
+3. If you need **paper stickers / scrap-by-scrap year-number reveal** (or a map only as backdrop for that craft), stop here and load [map-story-collage/README.md](map-story-collage/README.md) instead of forcing a glass ASS card into that look.
 4. Choose the lightest output. A two-row role table needs no framework. A few nodes
    and arrows can be rendered with SVG, Pillow or ASS; choose HyperFrames/live-panel
    only for a concrete animation gap. A reference is not a requirement to build an

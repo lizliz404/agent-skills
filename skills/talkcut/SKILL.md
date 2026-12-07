@@ -130,12 +130,13 @@ All artifacts go into one working directory (`work/` below); scripts hand off on
 ```
 `cut.json` (after render, final-cut times): `{"media": "cut.mp4", "duration": …, "segments": [[src_start, src_end], …], "sentences": [{id, start, end, text, words[]}]}`
 
-## Adjacent: map-moving geography stories
+## Adjacent: paper-sticker collage + year/number reveal
 
-When a history/geography story must **move across a map** (purchase, voyage, border, trade route) and needs code-drawn collage inserts — not a sparse ASS diagram over talking-head footage — load [references/map-story-collage/README.md](references/map-story-collage/README.md) and the vendored [map-story-collage skill](references/vendor/map-story-collage/). That path is VO-timed, Natural Earth–backed, contact-sheet QC before full render. It does **not** replace the ASR/cut pipeline above; keep it opt-in. For relation diagrams on existing footage, stay on [explanatory-compositions.md](references/explanatory-compositions.md) / [composition-kit.md](references/composition-kit.md).
+When an explainer needs **in-timeline paper stickers** (FIG sheet, halftone cut-outs, marker notes) and especially a **scrap-by-scrap year/number reveal** over an under-layer accent — not a sparse ASS relation diagram — load [references/map-story-collage/README.md](references/map-story-collage/README.md). Lead craft is sticker slap + per-glyph ransom scraps + one yellow accent; a flying map is optional scaffolding only. Vendor snapshot: [map-story-collage](references/vendor/map-story-collage/). Does **not** replace the ASR/cut pipeline; keep opt-in. Static episode covers stay on `paper_cover.py` / [series-covers.md](references/series-covers.md). Relation diagrams on footage: [explanatory-compositions.md](references/explanatory-compositions.md) / [composition-kit.md](references/composition-kit.md).
+
 
 ## Boundaries
 
 - Upload nothing to any service other than Volcengine; never commit or print credentials.
 - Never overwrite the user's source footage; all output goes into `work/`.
-- Out of scope: colour grading, music, B-roll, covers. For animated captions, hand `cut.json` to a tool like HyperFrames. For map-story collage B-roll, use the adjacent map-story path as a **separate** render, then package-join only if asked.
+- Out of scope: colour grading, music, B-roll, covers. For animated captions, hand `cut.json` to a tool like HyperFrames. For sticker/reveal or map-scaffolded B-roll, use the adjacent collage path as a **separate** overlay/render, then package-join only if asked.
