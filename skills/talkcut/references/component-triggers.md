@@ -52,6 +52,13 @@ crossfade — never leave bidirectional lines stacked. See composition-kit.md.
 Duration is not a trigger: a 10-minute demo can ship zero inserts; a 1-minute
 clip can earn one.
 
+## Map-story collage (full-frame geography)
+
+Separate from ASS explanatory compositions. OFF by default.
+
+- OFF: talking-head / screen demo; relation diagrams that fit composition-kit; story that does not move across places; no verified facts/number for the reveal.
+- ON: the viewer's question is geographic motion (purchase, voyage, border, war/trade route) **and** a code-drawn map collage is the clearest picture — see [map-story-collage/README.md](map-story-collage/README.md). Render as its own piece; do not bloat the ASR/cut path.
+
 ## First-frame cover (burned poster frame)
 
 Distinct from a standalone cover image (series-covers.md). Burn the paper-strip

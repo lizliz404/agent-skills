@@ -1,7 +1,7 @@
 # Vendored reference snapshots
 
 Read-only snapshots of the projects talkcut learned from, kept so agents can read their source offline.
-Each was a shallow clone of the default branch on 2026-10-17 (UTC+8), with `.git` removed (plain files, not submodules).
+Most were shallow clones of the default branch on 2026-10-17 (UTC+8), with `.git` removed (plain files, not submodules). `map-story-collage/` is a 2026-12-08 skill-zip snapshot (no git history).
 talkcut's own scripts do not import any of this code.
 
 **License notice:** every folder here keeps its **own upstream license**. The repository's MIT license does **not** apply to these files. AGPL-3.0 (ai-jian-koubo, hotclip) and CC BY-NC 4.0 (dbskill, non-commercial only) carry obligations of their own, so check them before reusing any of this code.
@@ -16,6 +16,7 @@ talkcut's own scripts do not import any of this code.
 | `hotclip/` | https://github.com/xixihhhh/hotclip | `4f4347d12c8a989d16be46aaeed7455d1f35f992` | 2026-10-08 | AGPL-3.0 | 7.1 MB | `resources/fonts/SourceHanSansSC-Bold.otf` (17 MB), `docs/media/clip-*.mp4` |
 | `cli/` (Gitruck) | https://github.com/Gitruck/cli | `b13422c057ede71928777839be635a1e1377cc8b` | 2026-10-17 | MIT | 7.5 MB | nothing (`.gitmodules` kept as a plain file; submodules not fetched) |
 | `hyperframes/` | https://github.com/heygen-com/hyperframes | `b18b3e958aa199529fa5fa06728e81b97d520021` | 2026-10-17 | Apache-2.0 | 9.8 MB | **Partial snapshot** (full repo is 348 MB): kept only `README.md`, `LICENSE`, `CREDITS.md`, `skills/embedded-captions`, `skills/talking-head-recut`, `skills/hyperframes-core`, `registry/components/caption-*`, `packages/core/src` + `package.json`. Dropped: docs, examples, other skills and packages, registry blocks, and all media |
+| `map-story-collage/` | https://bruce-map-animation.pages.dev (from [@Bruceisrich](https://x.com/Bruceisrich/status/2129928851094388986)) | skill zip snapshot 2026-12-08 | 2026-12-08 Asia/Shanghai | **No LICENSE in zip** — free download; see `ATTRIBUTION.md` before commercial redistrib | ~0.11 MB | fonts/, geo/, atlas_cache/, demo MP4 (media hygiene; keyframes under `../map-story-collage/keyframes/`) |
 
 Stripping rules for every repo: removed `.git`, `node_modules`, `__pycache__`, video/audio/archive/model-weight/font files, GIFs, and any file over 1 MB. `.env*` files were removed except `*.example` templates, which contain placeholders only.
 

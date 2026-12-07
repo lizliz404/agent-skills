@@ -8,7 +8,7 @@ description: >-
   Use when the user wants to cut a talking-head video, remove retakes, add subtitles, or add chapter navigation.
 license: MIT
 metadata:
-  version: "0.3.0"
+  version: "0.3.1"
   evidence-basis: "Real Linux footage: live Doubao ASR, manually reviewed cuts, semantic captions, full decode and sampled browser playback in an extended workspace; semantic validator/burn gates integrated here, richer workspace UI/rendering not yet fully bundled"
 ---
 
@@ -130,8 +130,12 @@ All artifacts go into one working directory (`work/` below); scripts hand off on
 ```
 `cut.json` (after render, final-cut times): `{"media": "cut.mp4", "duration": …, "segments": [[src_start, src_end], …], "sentences": [{id, start, end, text, words[]}]}`
 
+## Adjacent: map-moving geography stories
+
+When a history/geography story must **move across a map** (purchase, voyage, border, trade route) and needs code-drawn collage inserts — not a sparse ASS diagram over talking-head footage — load [references/map-story-collage/README.md](references/map-story-collage/README.md) and the vendored [map-story-collage skill](references/vendor/map-story-collage/). That path is VO-timed, Natural Earth–backed, contact-sheet QC before full render. It does **not** replace the ASR/cut pipeline above; keep it opt-in. For relation diagrams on existing footage, stay on [explanatory-compositions.md](references/explanatory-compositions.md) / [composition-kit.md](references/composition-kit.md).
+
 ## Boundaries
 
 - Upload nothing to any service other than Volcengine; never commit or print credentials.
 - Never overwrite the user's source footage; all output goes into `work/`.
-- Out of scope: colour grading, music, B-roll, covers. For animated captions, hand `cut.json` to a tool like HyperFrames.
+- Out of scope: colour grading, music, B-roll, covers. For animated captions, hand `cut.json` to a tool like HyperFrames. For map-story collage B-roll, use the adjacent map-story path as a **separate** render, then package-join only if asked.
