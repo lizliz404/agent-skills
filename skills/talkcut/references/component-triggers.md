@@ -57,7 +57,7 @@ clip can earn one.
 Separate from ASS relation diagrams and from static `paper_cover.py` covers. OFF by default.
 
 - OFF: captions already carry the number; composition-kit diagram fits; no need for paper surface language; clean_review stage.
-- ON (stickers/reveal): a year, price or punch number should **land scrap-by-scrap** on paper chips, or props need slap-landing cut-outs with one accent under-layer — see [map-story-collage/README.md](map-story-collage/README.md) (主要矛盾 = stickers + 年限揭示).
+- ON (stickers/reveal): a year, price or punch number should **land scrap-by-scrap** on paper chips, or props need slap-landing cut-outs with one accent under-layer — see [map-story-collage/README.md](map-story-collage/README.md) (主要矛盾 = stickers + 年限揭示; FIG card = type-on then post-type yellow highlighter, see its teardown section).
 - ON (full map scaffold): only if the viewer question is also geographic motion; map camera is optional, not required for the sticker craft.
 - Render as its own overlay/pass; do not bloat the ASR/cut path.
 
