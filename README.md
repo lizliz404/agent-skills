@@ -9,7 +9,7 @@ graph TD
     README["README.md — you are here"] --> SKILLS["skills/ · twenty-two packs<br/>each: SKILL.md + optional scripts/ + references/ (+ evals/)"]
     SKILLS --> VOICE["Voice & content<br/>doubao-tts · video-script-conversion · talkcut"]
     SKILLS --> VISUAL["Replication & visual<br/>landing-page-replication-v5 · webgl-threejs-background-animation<br/>interactive-projects-stream · design-md-visual-system<br/>visual-explainer · claude-design · html-slides · presentation-logic"]
-    SKILLS --> TOOLS["Data & tooling<br/>geo-job-hunt · seo-master · clerk-auth · feedback-pipeline · typesafe-ai"]
+    SKILLS --> TOOLS["Data & tooling<br/>job-hunt · seo-master · clerk-auth · feedback-pipeline · typesafe-ai"]
     SKILLS --> NET["Network / infra<br/>ai-native-mihomo · ai-native-proof-ledger · cloudflare-cost-guard · ai-native-cicd"]
     SKILLS --> METHOD["Method & orchestration<br/>fleet-orch · software-factory"]
     SKILLS -.-> SITE["lizliz.xyz/skills"]
@@ -38,7 +38,7 @@ These packs come from real pipelines on lizliz.xyz: they were built to get actua
 
 - **Doubao TTS** — Turn articles into spoken audio, dual-speaker podcasts, and ASR transcripts via Volcengine 豆包语音 · [doubao-tts/](skills/doubao-tts/)
 - **Talkcut** — Cut talking-head videos: Doubao Speech (豆包语音) per-character ASR → AI keeps only the last take of repeated lines and preserves breathing pauses → localhost strike-through review → ffmpeg render + per-word highlight subtitles + chapter navigation bar · [talkcut/](skills/talkcut/)
-- **Geo Job Hunt** — Find jobs inside a map radius — Amap fence + Liepin hiring, batch apply with rate-limit guardrails · [geo-job-hunt/](skills/geo-job-hunt/)
+- **Job Hunt** — End-to-end AI job-hunt workflow: multi-channel target scouting (aggregators + official sites + X founder graph/vision) → DNS MX preflight → anti-5.7.1 `gws` direct outreach → inbox bounce/reply triage (optional Amap district fence + Liepin module) · [job-hunt/](skills/job-hunt/)
 - **Landing Replication v5** — Copy a marketing landing page with measurable gates: capture, density, micro-parity, offline behavior probes · [landing-page-replication-v5/](skills/landing-page-replication-v5/)
 - **Video Script Conversion** — Rebuild, refine, and audit spoken-voice scripts from articles — five seconds decide if viewers stay · [video-script-conversion/](skills/video-script-conversion/)
 - **DESIGN.md Visual System** — Write implementation-grade DESIGN.md — YAML tokens plus the judgment prose agents need to ship UI without inventing taste · [design-md-visual-system/](skills/design-md-visual-system/)
@@ -101,7 +101,7 @@ Use the landing-page-replication-v5 skill to copy https://example.com — captur
 ```
 
 ```text
-用 geo-job-hunt 技能：在天河区半径 5 公里内找前端岗位，反向确认公司，列 10 个可投的。
+用 job-hunt 技能：扫杭州近 3 个月活跃 AI 初创实习直投邮箱，跑 MX 预检，按人类直投规范用 gws 分批发送并追踪回复。
 ```
 
 Each pack's `SKILL.md` starts with a workflow map, so the agent knows what to do without you spelling it out every time.
