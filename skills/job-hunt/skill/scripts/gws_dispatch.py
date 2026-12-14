@@ -287,6 +287,38 @@ def write_receipt_log(path: str, report: dict[str, Any], *, append: bool = False
             fh.write(md)
 
 
+def probe_async_mailer_daemon(
+    known_bounce_ids: set[str],
+    *,
+    runner: Callable[[list[str]], tuple[int, str, str]],
+) -> tuple[bool, str, set[str]]:
+    """查询收件箱新增的 mailer-daemon 异步退信，命中 5.7.1 / 发信限额则返回 True。"""
+    params = json.dumps({"userId": "me", "q": "from:mailer-daemon newer_than:1h", "maxResults": 5})
+    rc, out, _ = runner(["gws", "gmail", "users", "messages", "list", "--params", params])
+    if rc != 0:
+        return False, "", known_bounce_ids
+    payload = parse_gws_json(out)
+    msgs = payload.get("messages") if isinstance(payload, dict) else None
+    if not isinstance(msgs, list):
+        return False, "", known_bounce_ids
+    updated = set(known_bounce_ids)
+    for m in msgs:
+        mid = str(m.get("id") or "")
+        if not mid or mid in known_bounce_ids:
+            continue
+        updated.add(mid)
+        gparams = json.dumps({"userId": "me", "id": mid, "format": "metadata"})
+        grc, gout, _ = runner(["gws", "gmail", "users", "messages", "get", "--params", gparams])
+        if grc != 0:
+            continue
+        detail = parse_gws_json(gout)
+        snippet = str((detail or {}).get("snippet") or "")
+        lower = snippet.lower()
+        if is_rate_block_output(snippet) or "reached a limit for sending mail" in lower or "limit for sending" in lower:
+            return True, snippet[:180], updated
+    return False, "", updated
+
+
 def dispatch_tasks(
     tasks: list[dict[str, Any]],
     *,
@@ -295,6 +327,8 @@ def dispatch_tasks(
     check_mx: bool = True,
     strict_mx: bool = False,
     check_sent: bool | None = None,
+    check_async_bounce: bool = False,
+    async_bounce_wait: float = 5.0,
     batch_size: int = 8,
     min_delay: float = 15.0,
     max_delay: float = 30.0,
@@ -343,6 +377,9 @@ def dispatch_tasks(
 
     # 3. 去重与逐条分发
     seen_recipients: set[str] = set()
+    known_bounce_ids: set[str] = set()
+    if mode == "send" and check_async_bounce:
+        _, _, known_bounce_ids = probe_async_mailer_daemon(set(), runner=gws_run)
     results: list[dict[str, Any]] = []
     sent_count = 0
     consecutive_errors = 0
@@ -538,18 +575,30 @@ def dispatch_tasks(
         sent_count += 1
         counts["executed"] += 1
         msg_id, thread_id = extract_message_id(out)
-        results.append(
-            {
-                "index": idx,
-                "company": company,
-                "to": to,
-                "status": "DRAFT_SAVED" if mode == "draft" else "SENT_OK",
-                "message_id": msg_id,
-                "thread_id": thread_id,
-                "at": datetime.now().strftime("%H:%M:%S"),
-                "note": "已存草稿" if mode == "draft" else "gws 发送成功",
-            }
-        )
+        row = {
+            "index": idx,
+            "company": company,
+            "to": to,
+            "status": "DRAFT_SAVED" if mode == "draft" else "SENT_OK",
+            "message_id": msg_id,
+            "thread_id": thread_id,
+            "at": datetime.now().strftime("%H:%M:%S"),
+            "note": "已存草稿" if mode == "draft" else "gws 发送成功",
+        }
+        if mode == "send" and check_async_bounce:
+            if async_bounce_wait > 0:
+                sleeper(async_bounce_wait)
+            blocked, bounce_snip, known_bounce_ids = probe_async_mailer_daemon(
+                known_bounce_ids, runner=gws_run
+            )
+            if blocked:
+                counts["executed"] -= 1
+                counts["failed"] += 1
+                tripped = True
+                trip_reason = "收件箱检测到 Gmail 异步退信（5.7.1 / 发信限额），立即熔断停手"
+                row["status"] = "ASYNC_BOUNCE_RATE_LOCK"
+                row["note"] = bounce_snip
+        results.append(row)
 
     report = {
         "mode": mode,
@@ -580,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict-mx", action="store_true", help="除 NXDOMAIN 外，也跳过 NO_MX / ERROR")
     ap.add_argument("--check-sent", dest="check_sent", action="store_true", default=None, help="强制查 gws in:sent 去重")
     ap.add_argument("--no-check-sent", dest="check_sent", action="store_false", help="跳过 gws in:sent 去重")
+    ap.add_argument("--no-check-async-bounce", action="store_true", help="关闭发后收件箱 mailer-daemon 异步限额退信探针")
+    ap.add_argument("--async-bounce-wait", type=float, default=5.0, help="发后等待异步退信探针秒数（默认 5）")
     ap.add_argument("--batch-size", type=int, default=8, help="单批最多发送/存草稿数（默认 8）")
     ap.add_argument("--min-delay", type=float, default=15.0, help="每封最小随机间隔秒（默认 15）")
     ap.add_argument("--max-delay", type=float, default=30.0, help="每封最大随机间隔秒（默认 30）")
@@ -606,6 +657,8 @@ def main(argv: list[str] | None = None) -> int:
             check_mx=not args.no_check_mx,
             strict_mx=args.strict_mx,
             check_sent=args.check_sent,
+            check_async_bounce=(mode == "send" and not args.no_check_async_bounce),
+            async_bounce_wait=args.async_bounce_wait,
             batch_size=args.batch_size,
             min_delay=args.min_delay,
             max_delay=args.max_delay,

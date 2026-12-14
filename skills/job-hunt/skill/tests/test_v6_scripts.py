@@ -382,6 +382,45 @@ class TestTriageInbox(unittest.TestCase):
         self.assertIn("5.7.1 rate-block", md)
 
 
+class TestAsyncBounceBreaker(unittest.TestCase):
+    def test_async_mailer_daemon_bounce_trips_circuit_breaker(self) -> None:
+        tasks = [
+            {"company": "FirstCo", "to": "a@first.example", "subject": "S1", "body": "B1"},
+            {"company": "SecondCo", "to": "b@second.example", "subject": "S2", "body": "B2"},
+        ]
+        state = {"sent": 0}
+
+        def fake_runner(cmd: list[str]) -> tuple[int, str, str]:
+            if "+send" in cmd:
+                state["sent"] += 1
+                return 0, json.dumps({"id": f"sent-{state['sent']}"}), ""
+            if "list" in cmd:
+                if state["sent"] == 0:
+                    return 0, json.dumps({"messages": []}), ""
+                return 0, json.dumps({"messages": [{"id": "bounce-new-1"}]}), ""
+            if "get" in cmd:
+                return 0, json.dumps({"snippet": "You have reached a limit for sending mail. Your message was not sent."}), ""
+            return 0, "{}", ""
+
+        code, report = gws_dispatch.dispatch_tasks(
+            tasks,
+            mode="send",
+            check_mx=False,
+            check_sent=False,
+            check_async_bounce=True,
+            async_bounce_wait=0,
+            min_delay=0,
+            max_delay=0,
+            runner=fake_runner,
+            sleeper=lambda _: None,
+        )
+        self.assertEqual(code, 3)
+        self.assertTrue(report["circuit_breaker_tripped"])
+        self.assertEqual(state["sent"], 1)
+        self.assertEqual(report["results"][0]["status"], "ASYNC_BOUNCE_RATE_LOCK")
+        self.assertEqual(report["results"][1]["status"], "ABORTED_CIRCUIT_BREAKER")
+
+
 class TestCliHelpSmoke(unittest.TestCase):
     def test_all_scripts_help(self) -> None:
         for name in (
