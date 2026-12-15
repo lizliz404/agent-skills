@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""dev-wheel — deterministic cross-repo wheel discovery, workspace index, and hygiene check."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import html
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HOME = Path.home()
+DEV_ROOT = HOME / "dev"
+REPOS_ROOT = DEV_ROOT / "repos"
+WT_ROOT = DEV_ROOT / ".wt"
+PROBE_BIN = HOME / ".local" / "bin" / "probe"
+INDEX_MD = DEV_ROOT / "INDEX.md"
+MANIFEST_YAML = DEV_ROOT / "manifest.yaml"
+FLEET_HOME = HOME / "fleet-orch"
+FLEET_CANON = DEV_ROOT / "agent-skills" / "skills" / "fleet-orch"
+
+NON_PROJECT_TOP = {
+    "_archived",
+    "_proposal-tpl",
+    ".wt",
+    "bin",
+    "repos",
+    "research",
+    "typesafe",
+}
+NON_DEV_LEAKS = (
+    "thinkerdoerprompter",
+    "reading-library",
+    "music",
+    "liz-notes",
+    "liz-writing",
+)
+FLEET_SCRIPTS = (
+    "fleet-boss",
+    "fleet-clean.sh",
+    "fleet-doctor",
+    "fleet-guard.py",
+    "fleet-heartbeat.sh",
+    "fleet-report",
+    "fleet-spawn",
+    "fleet-verify",
+    "watchdog.sh",
+)
+PROBE_IGNORES = (
+    "**/cases/**",
+    "**/CHANGELOG*",
+    "**/docs/releases/**",
+    "**/out/**",
+    "**/evidence/**",
+    "**/react_dist/**",
+    "**/.venv/**",
+    "**/node_modules/**",
+    "**/.next/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/__pycache__/**",
+    "**/*.lock",
+    "**/*-lock.yaml",
+    "**/package-lock.json",
+    "**/*.min.*",
+    "**/*.map",
+)
+
+WHEEL_GROUPS: dict[str, tuple[str, ...]] = {
+    "ui": (
+        "shadcn-ui",
+        "shadcn-admin",
+        "assistant-ui",
+        "beautiful-ui",
+        "beautiful-html-templates",
+        "design-templates",
+        "emilkowalski-skills",
+        "frontend-slides",
+        "impeccable",
+        "ui-ux-pro-max-skill",
+        "vercel-chatbot",
+        "json-render",
+        "fragments",
+        "artkit",
+    ),
+    "agent": (
+        "agent-context",
+        "agent-crm",
+        "agent-skills-audit",
+        "anthropic-skills",
+        "openai-skills",
+        "hermes-agent",
+        "OpenMausBot",
+        "openclaw",
+        "dsh-superagent-prototype",
+        "shepherdr",
+        "superpowers",
+        "hypit-upstream",
+        "pstack",
+        "ljg-skills",
+        "rea",
+        "ryugi",
+        "security-audit-skill",
+        "dbskill",
+        "skribe",
+    ),
+    "canvas": (
+        "open-canvas",
+        "excalidraw",
+        "excalicord-plus",
+        "diagram-design",
+        "video-editing-skill-gallery",
+        "live-panel-skill",
+        "Jev-cu",
+        "jev-ultrafast",
+        "telegram-web-a",
+        "telegram-web-k",
+        "glide",
+    ),
+    "infra": (
+        "doubao-murmur",
+        "mcp-vultr",
+        "open-seo",
+    ),
+}
+
+REPO_GROUP_BY_NAME: dict[str, str] = {
+    repo: grp for grp, repos in WHEEL_GROUPS.items() for repo in repos
+}
+
+
+def run_git(repo: Path, args: list[str], timeout: int = 5) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def redact_remote(url: str) -> str:
+    if not url:
+        return ""
+    return re.sub(r"://[^/@]+@", "://***@", url.strip())
+
+
+def yaml_str(val: str) -> str:
+    return json.dumps(val, ensure_ascii=False)
+
+
+def clean_summary(text: str, limit: int = 96) -> str:
+    s = re.sub(r"`+", "", text)
+    s = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html.unescape(s)
+    s = s.replace("*", "").replace("__", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > limit:
+        return s[: limit - 1].rstrip() + "…"
+    return s
+
+
+def read_skill_desc(path: Path) -> str:
+    skill_md = path / "SKILL.md"
+    if not skill_md.is_file():
+        return ""
+    try:
+        txt = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"^---\s*\n(.*?)\n---", txt, re.S)
+    if not m:
+        return ""
+    fm = m.group(1)
+    desc_m = re.search(r"^description:\s*(.+)$", fm, re.M)
+    if not desc_m:
+        return ""
+    raw = desc_m.group(1).strip().strip("\"'")
+    if raw in (">", "|", ">-", "|-"):
+        lines = []
+        cap = False
+        for ln in fm.splitlines():
+            if ln.startswith("description:"):
+                cap = True
+                continue
+            if cap:
+                if re.match(r"^[A-Za-z0-9_-]+:", ln):
+                    break
+                lines.append(ln.strip())
+        raw = " ".join(lines)
+    return clean_summary(raw)
+
+
+def read_readme_desc(path: Path) -> str:
+    for name in ("README.md", "README.zh-CN.md", "readme.md"):
+        p = path / name
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:60]
+        except OSError:
+            continue
+        in_html = False
+        in_fence = False
+        for raw in lines:
+            s = raw.strip()
+            if s.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if not s or s.startswith(("#", "---", "===", ">", "|")):
+                continue
+            if s.startswith(("![", "[[")):
+                continue
+            if s.startswith("<"):
+                if "<" in s and ">" not in s:
+                    in_html = True
+                continue
+            if in_html:
+                if ">" in s:
+                    in_html = False
+                continue
+            if re.fullmatch(r"[\W_]+", s) or re.fullmatch(r"(?:\*\*|_)[^*]+(?:\*\*|_)(?:\s*[·•|]\s*.*)?", s) and len(s) < 12:
+                continue
+            cleaned = clean_summary(s)
+            if not cleaned or re.fullmatch(r"[\W_]+", cleaned):
+                continue
+            return cleaned
+    return ""
+
+
+def detect_stack(path: Path) -> tuple[str, str]:
+    tags: list[str] = []
+    pkg_json = path / "package.json"
+    pkg_desc = ""
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            deps = {
+                **data.get("dependencies", {}),
+                **data.get("devDependencies", {}),
+            }
+            if "next" in deps:
+                tags.append("nextjs")
+            elif "vite" in deps or "solid-js" in deps:
+                tags.append("solid" if "solid-js" in deps else "vite")
+            elif "react" in deps:
+                tags.append("react")
+            else:
+                tags.append("node")
+            if (path / "tsconfig.json").is_file() or "typescript" in deps:
+                if "ts" not in tags:
+                    tags.append("ts")
+            if isinstance(data.get("description"), str):
+                pkg_desc = clean_summary(data["description"])
+        except Exception:
+            tags.append("node")
+    if (path / "pyproject.toml").is_file() or (path / "requirements.txt").is_file():
+        tags.append("python")
+    if (path / "Cargo.toml").is_file():
+        tags.append("rust")
+    if (path / "go.mod").is_file():
+        tags.append("go")
+    if (path / "SKILL.md").is_file() or (path / "skills").is_dir():
+        tags.append("skills")
+    if not tags and (path / "wrangler.toml").is_file():
+        tags.append("cf")
+    if not tags:
+        tags.append("docs/misc")
+    return ",".join(dict.fromkeys(tags[:3])), pkg_desc
+
+
+def inspect_repo(entry: Path, kind: str) -> dict:
+    resolved = entry.resolve()
+    stack, pkg_desc = detect_stack(resolved)
+    desc = read_skill_desc(resolved) or pkg_desc or read_readme_desc(resolved)
+    is_git = (resolved / ".git").exists()
+    last_commit = run_git(resolved, ["log", "-1", "--format=%cs"]) if is_git else ""
+    remote = redact_remote(run_git(resolved, ["remote", "get-url", "origin"])) if is_git else ""
+    group = "active" if kind == "active" else REPO_GROUP_BY_NAME.get(entry.name, "other")
+    rel = entry.relative_to(DEV_ROOT).as_posix()
+    sym_note = ""
+    if entry.is_symlink():
+        tgt = str(resolved)
+        if "/space1/" in tgt:
+            sym_note = "space1"
+        elif "/space2/" in tgt:
+            sym_note = "space2"
+    return {
+        "name": entry.name,
+        "kind": kind,
+        "group": group,
+        "rel_path": rel,
+        "abs_path": str(entry),
+        "stack": stack,
+        "last_commit": last_commit or "-",
+        "remote": remote,
+        "desc": desc or "-",
+        "sym_note": sym_note,
+    }
+
+
+def collect_repos() -> list[dict]:
+    targets: list[tuple[Path, str]] = []
+    for p in sorted(DEV_ROOT.iterdir(), key=lambda x: x.name.lower()):
+        if p.name in NON_PROJECT_TOP or "-wt-" in p.name or p.name.startswith("."):
+            continue
+        if p.is_dir():
+            targets.append((p, "active"))
+    if REPOS_ROOT.is_dir():
+        for p in sorted(REPOS_ROOT.iterdir(), key=lambda x: x.name.lower()):
+            if p.name.startswith("."):
+                continue
+            if p.is_dir():
+                targets.append((p, "wheel"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(lambda item: inspect_repo(*item), targets))
+    return rows
+
+
+def active_project_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for p in sorted(DEV_ROOT.iterdir(), key=lambda x: x.name.lower()):
+        if p.name in NON_PROJECT_TOP or "-wt-" in p.name or p.name.startswith("."):
+            continue
+        if p.is_dir():
+            dirs.append(p.resolve())
+    return dirs
+
+
+def resolve_search_paths(group: str, repos: list[str]) -> list[Path]:
+    if repos:
+        paths: list[Path] = []
+        for name in repos:
+            cand_repo = REPOS_ROOT / name
+            cand_active = DEV_ROOT / name
+            if cand_repo.is_dir():
+                paths.append(cand_repo.resolve())
+            elif cand_active.is_dir():
+                paths.append(cand_active.resolve())
+            else:
+                print(f"error: unknown repo {name!r}", file=sys.stderr)
+                sys.exit(2)
+        return paths
+    if group == "active":
+        return active_project_dirs()
+    if group == "all":
+        return [REPOS_ROOT] if REPOS_ROOT.is_dir() else []
+    if group == "everywhere":
+        out = [REPOS_ROOT] if REPOS_ROOT.is_dir() else []
+        return out + active_project_dirs()
+    if group in WHEEL_GROUPS:
+        return [
+            (REPOS_ROOT / name).resolve()
+            for name in WHEEL_GROUPS[group]
+            if (REPOS_ROOT / name).is_dir()
+        ]
+    print(f"error: unknown group {group!r}", file=sys.stderr)
+    sys.exit(2)
+
+
+def _probe_base_args(args: argparse.Namespace) -> list[str]:
+    cmd = [str(PROBE_BIN), "search"]
+    if args.lang:
+        cmd += ["-l", args.lang]
+    if args.exact:
+        cmd.append("-e")
+    if args.files_only:
+        cmd.append("-f")
+    if args.dry_run:
+        cmd.append("--dry-run")
+    for pat in PROBE_IGNORES:
+        cmd += ["-i", pat]
+    return cmd
+
+
+def _search_one_json(base_cmd: list[str], query: str, target: Path, max_results: int, max_tokens: int) -> list[dict]:
+    cmd = [
+        *base_cmd,
+        "--max-results",
+        str(max_results),
+        "--max-tokens",
+        str(max_tokens),
+        "-o",
+        "json",
+        query,
+        str(target),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout:
+        return []
+    start = r.stdout.find("{")
+    if start < 0:
+        return []
+    try:
+        data = json.loads(r.stdout[start:])
+        return data.get("results", []) or []
+    except Exception:
+        return []
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    if not PROBE_BIN.is_file():
+        print(f"error: probe binary missing at {PROBE_BIN}", file=sys.stderr)
+        return 2
+    paths = resolve_search_paths(args.group, args.repo or [])
+    if not paths:
+        print("error: no matching paths for search", file=sys.stderr)
+        return 2
+    base_cmd = _probe_base_args(args)
+    if len(paths) == 1:
+        cmd = [
+            *base_cmd,
+            "--max-results",
+            str(args.max_results),
+            "--max-tokens",
+            str(args.max_tokens),
+            args.query,
+            str(paths[0]),
+        ]
+        return subprocess.run(cmd).returncode
+
+    per_repo_results = max(3, min(args.max_results, 6))
+    with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+        batches = list(
+            pool.map(
+                lambda p: _search_one_json(
+                    base_cmd, args.query, p, per_repo_results, args.max_tokens
+                ),
+                paths,
+            )
+        )
+    merged = sorted(
+        (item for batch in batches for item in batch),
+        key=lambda x: float(x.get("bm25_score") or 0.0),
+        reverse=True,
+    )
+    if not merged:
+        print("No results found.")
+        return 0
+
+    shown = 0
+    used_tokens = 0
+    for item in merged:
+        if shown >= args.max_results:
+            break
+        code = item.get("code") or ""
+        est_tok = max(1, len(code) // 4)
+        if shown > 0 and not args.files_only and used_tokens + est_tok > args.max_tokens:
+            break
+        lines = item.get("lines") or []
+        span = f":{lines[0]}-{lines[1]}" if len(lines) == 2 else ""
+        score = item.get("bm25_score") or 0.0
+        print(f"File: {item.get('file')}{span}  (bm25={score:.2f})")
+        if not args.files_only and not args.dry_run and code:
+            print(code)
+            print()
+        used_tokens += est_tok
+        shown += 1
+    print(f"Found {shown} results across {len(paths)} repos (matched blocks: {len(merged)})")
+    return 0
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    if not PROBE_BIN.is_file():
+        print(f"error: probe binary missing at {PROBE_BIN}", file=sys.stderr)
+        return 2
+    return subprocess.run([str(PROBE_BIN), "extract", *args.rest]).returncode
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    rows = collect_repos()
+    if args.group != "everywhere":
+        if args.group == "active":
+            rows = [r for r in rows if r["kind"] == "active"]
+        elif args.group == "all":
+            rows = [r for r in rows if r["kind"] == "wheel"]
+        else:
+            rows = [r for r in rows if r["group"] == args.group]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    for r in rows:
+        sym = f" [{r['sym_note']}]" if r["sym_note"] else ""
+        print(
+            f"{r['group']:<7} {r['name']:<28} {r['stack']:<16} "
+            f"{r['last_commit']:<10}{sym}  {r['desc']}"
+        )
+    print(f"\ntotal: {len(rows)}")
+    return 0
+
+
+def render_index_md(rows: list[dict]) -> str:
+    active = [r for r in rows if r["kind"] == "active"]
+    wheels = [r for r in rows if r["kind"] == "wheel"]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = [
+        "# ~/dev Workspace & Wheel Catalog",
+        "",
+        f"> Auto-generated by `dev-wheel index` ({now}). Do not edit by hand.",
+        "> Read-only code/wheel lookup is always permitted across `~/dev/` and `~/dev/repos/`. Write only inside your assigned path.",
+        "",
+        "## Quick Lookup",
+        "",
+        "- Search code wheels: `dev-wheel search \"<query>\" [--group ui|agent|canvas|infra|active|all] [--repo <name>]`",
+        "- Inspect function/block: `dev-wheel extract <file>:<line>`",
+        "- Inventory JSON / table: `dev-wheel list [--json] [--group ...]`",
+        "- Workspace hygiene check: `dev-wheel doctor`",
+        "- Multi-repo tasks: `mani -c ~/dev/manifest.yaml list` / `mani -c ~/dev/manifest.yaml run status`",
+        "",
+        "## Layout Conventions",
+        "",
+        "- `~/dev/<project>/`: active code repositories (including selected symlinks to `space1`).",
+        "- `~/dev/repos/<wheel>/`: read-only reference repos and skill libraries (`node_modules`/`.venv` stripped).",
+        "- `~/dev/.wt/<repo>/<name>/`: centralized git worktrees (`fleet-spawn --worktree`, hydrated via Btrfs reflink).",
+        "- Personal non-dev repos live outside `~/dev/`: `~/thinkerdoerprompter`, `~/music`, `~/reading-library`.",
+        "",
+        f"## Active Projects ({len(active)})",
+        "",
+        "| Repo | Stack | Last Commit | Location | Summary |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for r in active:
+        loc = f"`{r['rel_path']}`" + (f" ({r['sym_note']})" if r["sym_note"] else "")
+        desc = r["desc"].replace("|", "\\|")
+        lines.append(f"| `{r['name']}` | {r['stack']} | {r['last_commit']} | {loc} | {desc} |")
+
+    lines += ["", f"## Reference Wheels ({len(wheels)})", ""]
+    for grp in ("ui", "agent", "canvas", "infra", "other"):
+        sub = [r for r in wheels if r["group"] == grp]
+        if not sub:
+            continue
+        lines += [
+            f"### {grp} ({len(sub)})",
+            "",
+            "| Repo | Stack | Last Commit | Summary |",
+            "| --- | --- | --- | --- |",
+        ]
+        for r in sub:
+            desc = r["desc"].replace("|", "\\|")
+            lines.append(f"| `{r['name']}` | {r['stack']} | {r['last_commit']} | {desc} |")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_manifest_yaml(rows: list[dict]) -> str:
+    lines = [
+        "# Auto-generated by `dev-wheel index` — do not edit by hand.",
+        "projects:",
+    ]
+    seen_ids: set[str] = set()
+    for r in rows:
+        pid = r["name"]
+        if pid in seen_ids:
+            pid = f"{r['kind']}-{pid}"
+        seen_ids.add(pid)
+        tags = [r["kind"], r["group"]] + [t for t in r["stack"].split(",") if t and t != "docs/misc"]
+        lines.append(f"  {yaml_str(pid)}:")
+        lines.append(f"    path: {yaml_str(r['rel_path'])}")
+        if r["remote"]:
+            lines.append(f"    url: {yaml_str(r['remote'])}")
+        lines.append("    tags:")
+        for t in dict.fromkeys(tags):
+            lines.append(f"      - {yaml_str(t)}")
+        lines.append(f"    desc: {yaml_str(r['desc'])}")
+    lines += [
+        "",
+        "tasks:",
+        "  status:",
+        "    desc: Show git branch and dirty state",
+        "    cmd: git status -sb",
+        "  hygiene:",
+        "    desc: Check ~/dev workspace health",
+        f"    cmd: {yaml_str(str(HOME / '.local' / 'bin' / 'dev-wheel') + ' doctor')}",
+        "  reindex:",
+        "    desc: Regenerate ~/dev/INDEX.md and ~/dev/manifest.yaml",
+        f"    cmd: {yaml_str(str(HOME / '.local' / 'bin' / 'dev-wheel') + ' index')}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_index(_: argparse.Namespace) -> int:
+    rows = collect_repos()
+    INDEX_MD.write_text(render_index_md(rows), encoding="utf-8")
+    MANIFEST_YAML.write_text(render_manifest_yaml(rows), encoding="utf-8")
+    n_active = sum(1 for r in rows if r["kind"] == "active")
+    n_wheel = sum(1 for r in rows if r["kind"] == "wheel")
+    print(f"indexed {n_active} active + {n_wheel} wheels -> {INDEX_MD}, {MANIFEST_YAML}")
+    return 0
+
+
+def registered_worktrees(repo: Path) -> set[Path]:
+    out = run_git(repo, ["worktree", "list", "--porcelain"])
+    paths: set[Path] = set()
+    for ln in out.splitlines():
+        if ln.startswith("worktree "):
+            paths.add(Path(ln[len("worktree "):]).resolve())
+    return paths
+
+
+def find_broken_symlinks(root: Path, max_depth: int, skip_names: set[str]) -> list[Path]:
+    broken: list[Path] = []
+    if not root.exists():
+        return broken
+
+    def walk(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            return
+        for ent in entries:
+            if ent.name in skip_names:
+                continue
+            p = Path(ent.path)
+            if ent.is_symlink():
+                if not p.exists():
+                    broken.append(p)
+                continue
+            if ent.is_dir(follow_symlinks=False):
+                walk(p, depth + 1)
+
+    walk(root, 1)
+    return broken
+
+
+def find_stray_deps(root: Path, max_depth: int) -> list[Path]:
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    targets = {"node_modules", ".venv", ".tmp"}
+
+    def walk(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            return
+        for ent in entries:
+            if ent.name == ".git":
+                continue
+            if ent.name in targets and ent.is_dir(follow_symlinks=False):
+                found.append(Path(ent.path))
+                continue
+            if ent.is_dir(follow_symlinks=False):
+                walk(Path(ent.path), depth + 1)
+
+    walk(root, 1)
+    return found
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    fails: list[str] = []
+    infos: list[str] = []
+
+    wt_cache: dict[str, set[Path]] = {}
+    legacy_wts: list[str] = []
+    zombies: list[str] = []
+    for p in sorted(DEV_ROOT.iterdir(), key=lambda x: x.name):
+        if "-wt-" not in p.name or not p.is_dir():
+            continue
+        parent_name = p.name.split("-wt-", 1)[0]
+        parent = DEV_ROOT / parent_name
+        if parent.is_dir():
+            if parent_name not in wt_cache:
+                wt_cache[parent_name] = registered_worktrees(parent)
+            if p.resolve() in wt_cache[parent_name]:
+                legacy_wts.append(p.name)
+            else:
+                zombies.append(str(p))
+        else:
+            zombies.append(str(p))
+    if WT_ROOT.is_dir():
+        for repo_dir in WT_ROOT.iterdir():
+            if not repo_dir.is_dir():
+                continue
+            parent = DEV_ROOT / repo_dir.name
+            reg = registered_worktrees(parent) if parent.is_dir() else set()
+            for wt_dir in repo_dir.iterdir():
+                if wt_dir.is_dir() and wt_dir.resolve() not in reg:
+                    zombies.append(str(wt_dir))
+    if zombies:
+        fails.append(f"zombie worktrees ({len(zombies)}): {', '.join(zombies[:4])}")
+    if legacy_wts:
+        infos.append(f"legacy active wt: {len(legacy_wts)}")
+
+    stray = find_stray_deps(REPOS_ROOT, max_depth=3)
+    if stray:
+        fails.append(
+            f"stray deps in repos/ ({len(stray)}): {', '.join(str(x) for x in stray[:4])}"
+        )
+
+    broken: list[Path] = []
+    broken.extend(
+        find_broken_symlinks(
+            DEV_ROOT,
+            max_depth=2,
+            skip_names={"_archived", "node_modules", ".venv", ".git"},
+        )
+    )
+    for sub in (
+        DEV_ROOT / "typesafe" / "jev",
+        HOME / ".agents" / "skills",
+        HOME / ".agents" / "skills-parked",
+    ):
+        broken.extend(find_broken_symlinks(sub, max_depth=1, skip_names=set()))
+    if broken:
+        fails.append(f"broken symlinks ({len(broken)}): {', '.join(str(x) for x in broken[:4])}")
+
+    leaks = [
+        str(p)
+        for base in (DEV_ROOT, REPOS_ROOT)
+        for name in NON_DEV_LEAKS
+        for p in [base / name]
+        if p.exists() or p.is_symlink()
+    ]
+    if leaks:
+        fails.append(f"non-dev leak in ~/dev: {', '.join(leaks)}")
+
+    drifted: list[str] = []
+    for name in FLEET_SCRIPTS:
+        link_p = FLEET_HOME / name
+        canon_p = FLEET_CANON / "scripts" / name
+        if not link_p.is_symlink() or Path(os.path.realpath(link_p)) != canon_p.resolve():
+            drifted.append(name)
+    tpl_link = FLEET_HOME / "task-card-template.md"
+    tpl_canon = FLEET_CANON / "references" / "task-card-template.md"
+    if not tpl_link.is_symlink() or Path(os.path.realpath(tpl_link)) != tpl_canon.resolve():
+        drifted.append("task-card-template.md")
+    if drifted:
+        fails.append(f"fleet script drift ({len(drifted)}): {', '.join(drifted[:5])}")
+
+    uv_cache = HOME / ".cache" / "uv"
+    if not uv_cache.is_dir():
+        fails.append("~/.cache/uv missing")
+    else:
+        same_fs = os.stat(uv_cache.resolve()).st_dev == os.stat(DEV_ROOT.resolve()).st_dev
+        if not same_fs:
+            fails.append("~/.cache/uv on different FS than ~/dev (breaks Btrfs reflink/hardlink)")
+
+    st = os.statvfs(HOME)
+    free_gb = st.f_bavail * st.f_frsize / 1e9
+    if free_gb < 8.0:
+        fails.append(f"low disk free on /home: {free_gb:.1f}G (< 8.0G)")
+
+    if args.brief:
+        if fails:
+            print(f"{len(fails)} issue(s): {fails[0]}")
+            for msg in fails[1:4]:
+                print(msg)
+            return 1
+        extra = f", {', '.join(infos)}" if infos else ""
+        print(f"ok (repos clean, uv-fs=same, free={free_gb:.1f}G{extra})")
+        return 0
+
+    for label, bad in (
+        ("zombie worktrees", next((f for f in fails if f.startswith("zombie")), "")),
+        ("repos/ stray deps", next((f for f in fails if f.startswith("stray deps")), "")),
+        ("broken symlinks", next((f for f in fails if f.startswith("broken symlinks")), "")),
+        ("non-dev leaks", next((f for f in fails if f.startswith("non-dev leak")), "")),
+        ("fleet symlink SOT", next((f for f in fails if f.startswith("fleet script drift")), "")),
+        ("uv cache FS parity", next((f for f in fails if "~/.cache/uv" in f), "")),
+        ("disk headroom", next((f for f in fails if f.startswith("low disk")), "")),
+    ):
+        if bad:
+            print(f"[FAIL] {bad}")
+        else:
+            print(f"[PASS] {label}")
+    if infos:
+        print(f"[INFO] {', '.join(infos)}")
+    print(f"\nroot free: {free_gb:.1f}G")
+    return 1 if fails else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="dev-wheel", description="~/dev wheel search & workspace hygiene")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp_search = sub.add_parser("search", help="Search AST code blocks across wheel/active repos")
+    sp_search.add_argument("query", help="Probe search pattern")
+    sp_search.add_argument(
+        "--group",
+        default="all",
+        choices=("ui", "agent", "canvas", "infra", "active", "all", "everywhere"),
+        help="Target repo group (default: all wheels in ~/dev/repos)",
+    )
+    sp_search.add_argument("-r", "--repo", action="append", help="Specific repo directory name (repeatable)")
+    sp_search.add_argument("-e", "--exact", action="store_true", help="Exact case-insensitive match without stemming")
+    sp_search.add_argument("-l", "--lang", help="Language filter passed to probe")
+    sp_search.add_argument("--max-results", type=int, default=10)
+    sp_search.add_argument("--max-tokens", type=int, default=3500)
+    sp_search.add_argument("-f", "--files-only", action="store_true")
+    sp_search.add_argument("--dry-run", action="store_true")
+    sp_search.set_defaults(fn=cmd_search)
+
+    sp_ext = sub.add_parser("extract", help="Extract function/symbol context at file:line")
+    sp_ext.add_argument("rest", nargs=argparse.REMAINDER)
+    sp_ext.set_defaults(fn=cmd_extract)
+
+    sp_list = sub.add_parser("list", help="List repos and metadata")
+    sp_list.add_argument(
+        "--group",
+        default="everywhere",
+        choices=("ui", "agent", "canvas", "infra", "active", "all", "other", "everywhere"),
+    )
+    sp_list.add_argument("--json", action="store_true")
+    sp_list.set_defaults(fn=cmd_list)
+
+    sp_idx = sub.add_parser("index", help="Regenerate ~/dev/INDEX.md and ~/dev/manifest.yaml")
+    sp_idx.set_defaults(fn=cmd_index)
+
+    sp_doc = sub.add_parser("doctor", help="Check ~/dev workspace & fleet hygiene invariants")
+    sp_doc.add_argument("--brief", action="store_true", help="Compact output for fleet-doctor")
+    sp_doc.set_defaults(fn=cmd_doctor)
+
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
