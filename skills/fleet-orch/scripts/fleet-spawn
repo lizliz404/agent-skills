@@ -14,18 +14,18 @@ fleet/<name> 分支，并自动 reflink/offline 预热依赖）并把 --cwd 指�
 
 kind → argv（bypass flag 与 fleet-guard.py BYPASS 表一一对应，spawn 即合规）：
   devin        devin [--cloud] [--model M] --permission-mode dangerous
-  agy          agy --dangerously-skip-permissions
-  antigravity  antigravity --dangerously-skip-permissions
+  agy          agy [--model M] --dangerously-skip-permissions
+  antigravity  antigravity [--model M] --dangerously-skip-permissions
   claude       claude --dangerously-skip-permissions
   codex        codex --dangerously-bypass-approvals-and-sandbox
   gemini       gemini --yolo
   opencode     opencode（无已知 bypass flag，guard 不审，stderr 提醒）
   pi           pi [--provider magpie --model M]（免 permission flag）
 
---model 支持 devin 与 pi，且派工前先体检（pi 查目录拼写 + 真发一次 8-token 请求；
-devin 比对 `devin models`）。通道死了（欠费/端点错配/400）当场退出并给可用后备，
-不会让 worker 白跑一趟 —— 这就是"模型 400 白跑"那类事故的堵法。加 --no-check 跳过，
-加 --force 硬派。
+--model 支持 devin、pi、agy 与 antigravity，且派工前先体检（pi 查目录拼写 + 真发一次 8-token 请求；
+devin 比对 `devin models`；agy/antigravity 比对 `<kind> models`，支持模型 ID 或显示名如 `"Gemini 4 Neon (High)"`）。
+通道死了（欠费/端点错配/400）当场退出并给可用后备，不会让 worker 白跑一趟 —— 这就是"模型 400 白跑"那类事故的堵法。
+加 --no-check 跳过，加 --force 硬派。支持 `--role solo`（单兵模式标签）。
 
 --card <run>/cards/<name>.md 一起给时，额外打印一段可直接贴进任务卡的头
 （worker/地盘/回报地址/回执路径/验收命令），派工一次填对。
@@ -57,7 +57,10 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 FALLBACKS = {
     "pi": ("group/deepseek-v4.1-flash", "volcengine/deepseek-v4-1-flash-261017"),
     "devin": ("swe-2-max", "swe-2-flash-max"),
+    "agy": ("gemini-4-neon-high", "gemini-4-carbon-high"),
+    "antigravity": ("gemini-4-neon-high", "gemini-4-carbon-high"),
 }
+_AGY_MODELS_CACHE = {}
 
 
 def run(cmd, timeout=60):
@@ -78,6 +81,51 @@ def pi_catalog():
 def near(bad, ids, n=3):
     import difflib
     return difflib.get_close_matches(bad, sorted(ids), n=n, cutoff=0.5)
+
+
+def agy_models(cmd_name="agy"):
+    """解析 `<cmd_name> models` 的 `<id>\\t<display>` 输出，返回 (id_set, display_to_id)。"""
+    if cmd_name in _AGY_MODELS_CACHE:
+        return _AGY_MODELS_CACHE[cmd_name]
+    r = run([cmd_name, "models"], timeout=30)
+    ids = set()
+    display_to_id = {}
+    if r is not None and r.returncode == 0:
+        for raw in (r.stdout or "").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("Fetching "):
+                continue
+            if "\t" in line:
+                mid, disp = line.split("\t", 1)
+                mid = mid.strip()
+                disp = re.sub(r"\s+", " ", disp.strip()).lower()
+                if mid:
+                    ids.add(mid)
+                    display_to_id[mid.lower()] = mid
+                    if disp:
+                        display_to_id[disp] = mid
+            else:
+                parts = line.split(None, 1)
+                if parts:
+                    mid = parts[0].strip()
+                    ids.add(mid)
+                    display_to_id[mid.lower()] = mid
+    res = (ids, display_to_id)
+    if ids:
+        _AGY_MODELS_CACHE[cmd_name] = res
+    return res
+
+
+def resolve_agy_model(kind, model):
+    if not model:
+        return model
+    ids, display_to_id = agy_models(kind)
+    if not ids:
+        return model
+    if model in ids:
+        return model
+    norm = re.sub(r"\s+", " ", model.strip()).lower()
+    return display_to_id.get(norm, model)
 
 
 def check_model(kind, model):
@@ -107,6 +155,17 @@ def check_model(kind, model):
             return False, f"{model} 不在 `devin models`（{len(names)} 个）", \
                 ("相近: " + ", ".join(sug)) if sug else ""
         return True, "devin 目录 ok", ""
+    if kind in ("agy", "antigravity"):
+        ids, display_to_id = agy_models(kind)
+        if not ids:
+            return True, f"{kind} models 目录不可读，跳过校验", ""
+        resolved = resolve_agy_model(kind, model)
+        if resolved not in ids:
+            sug = near(model, ids | set(display_to_id))
+            return False, f"{model} 不在 `{kind} models`（{len(ids)} 个）", \
+                ("相近: " + ", ".join(sug)) if sug else ""
+        detail = f"{model} -> {resolved}" if resolved != model else resolved
+        return True, f"{kind} 目录 ok（{detail}）", ""
     return True, "该 kind 不校验模型", ""
 
 
@@ -118,15 +177,17 @@ def agent_argv(kind, model, extra, *, cloud=False):
     if kind == "pi":
         m = model.split("/", 1)[1] if model and model.startswith("magpie/") else model
         return ["pi"] + (["--provider", "magpie", "--model", m] if m else []) + extra
+    if kind in ("agy", "antigravity"):
+        resolved = resolve_agy_model(kind, model) if model else None
+        return [kind, "--dangerously-skip-permissions"] + \
+            (["--model", resolved] if resolved else []) + extra
     flag = {
-        "agy": "--dangerously-skip-permissions",
-        "antigravity": "--dangerously-skip-permissions",
         "claude": "--dangerously-skip-permissions",
         "codex": "--dangerously-bypass-approvals-and-sandbox",
         "gemini": "--yolo",
     }.get(kind)
     if model:
-        print(f"fleet-spawn: --model 仅 devin/pi 支持，{kind} 忽略", file=sys.stderr)
+        print(f"fleet-spawn: --model 仅 devin/pi/agy 支持，{kind} 忽略", file=sys.stderr)
     if kind == "opencode":
         print("fleet-spawn: opencode 无已知 bypass flag，fleet-guard 不审它；授权行为自查",
               file=sys.stderr)
