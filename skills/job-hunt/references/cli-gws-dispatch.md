@@ -123,19 +123,13 @@ python3 scripts/triage_inbox.py --days 3 --include-other --json
 
 ## 4. Full Script Inventory (Stdlib Only)
 
-All 9 bundled scripts require only Python 3.10+ standard library (zero `pip install`):
+All 3 bundled scripts require only Python 3.10+ standard library (zero `pip install`):
 
 | Script | Tier / Role | Purpose |
 |---|---|---|
 | `scripts/verify_targets_mx.py` | **Tier 2 · Preflight** | Extract emails from md/csv/json/stdin, parallel Google DoH MX check (`OK_MX`/`NXDOMAIN`/`NO_MX`), exit gate |
 | `scripts/gws_dispatch.py` | **Tier 2 · Dispatch** | Safe dry-run default; NDA gate, dedup, MX skip, `in:sent` check, anti-`5.7.1` pacing, async bounce probe, receipt log |
 | `scripts/triage_inbox.py` | **Tier 2 · Triage** | Pull recent non-sent Gmail messages and split human replies / auto-acks / classified hard bounces |
-| `scripts/geo_job_hunt.py` | Optional · Geo-Fence | Amap radius company discovery ↔ Liepin open jobs (`forward`/`reverse`/diff/md\|json\|html) |
-| `scripts/liepin_common.py` | Optional · Liepin Lib | `.env` discovery, SSE/HTTP client, rate-limit detector, adaptive `LiepinClient` |
-| `scripts/apply_batch.py` | Optional · Liepin Apply | Hunt JSON → `user-apply-job` (marks unverified success as `OK_UNVERIFIED`) |
-| `scripts/apply_tracker.py` | Optional · Tracker | Local application ledger (`add`/`list`/`set`/`due`/`export`/`import-json`) |
-| `scripts/probe_limit.py` | Optional · Watchdog | Quiet Liepin rate-limit probe + `probe_state.json` diagnostics |
-| `scripts/ensure_amap_timeout.py` | Optional · Config Fix | Idempotently add `amap.timeout: 120` to Hermes `config.yaml` |
 
 ---
 

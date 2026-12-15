@@ -22,7 +22,7 @@
 | **Grok Bot** | Gmail, Outlook (+ Google Drive/OneDrive) | Search, read, draft, send/reply/forward | **Yes** — can attach files the Bot prepared to a Gmail/Outlook draft and send them | Native X search (no X account needed) + web search. Bot also gets its own `@mail.grokbot.com` address: up to 10 attachments, 10 MB each, 25 MB total, 50 recipients. Best zero-CLI end-to-end path for Gmail users. |
 | **WorkBuddy** | QQ Mail; 海外版 adds Outlook/Gmail (Oct 2026) | QQ Mail connector: QR auth, account info, read inbox last month, send, optional delete | **Yes** on QQ Mail (local file as attachment) | Domestic build is Tencent-centric: QQ Mail, Tencent Docs, Tencent Meeting, TAPD, Tencent Drive + custom MCP. Also has its own Agent Mail inbox (`我的邮箱`, `xxx.agent@qq.com`). |
 | **豆包工作** (desktop) | QQ Mail, NetEase Mail (no Gmail connector documented) | Read/send/manage attachments via connectors | Use WorkBuddy / QQ Agent Mail / manual attach if exact attachment behavior is unverified | Plain 豆包 chat without a connector only drafts copy. It is **豆包工作** desktop with 连接器 that can send through QQ Mail. Do not claim "豆包 connects Gmail". |
-| **QQ Agent Mail** (`agent.qq.com`) | Dedicated `xxx@agent.qq.com` inbox | OAuth CLI via WeChat scan; supports WorkBuddy, 豆包超能模式, Claude Code, Codex, Hermes, Cursor, etc. | **Yes** — up to 20 MB, 50 attachments | Isolated from your personal QQ mailbox. 1 GB storage, 50 sends/day. Good clean-sender option for CN users. |
+| **QQ Agent Mail** (`agent.qq.com`) | Dedicated `xxx@agent.qq.com` inbox | OAuth CLI via WeChat scan; supports WorkBuddy, 豆包超能模式, Claude Code, Codex, OpenCode, Cursor, etc. | **Yes** — up to 20 MB, 50 attachments | Isolated from your personal QQ mailbox. 1 GB storage, 50 sends/day. Good clean-sender option for CN users. |
 | **`gws` CLI** (Tier 2) | Gmail / Google Workspace | Full Gmail API via local shell | **Yes** | Requires Python 3.10+, local shell, and working `gws` OAuth; see `cli-gws-dispatch.md`. |
 
 ---
@@ -47,7 +47,7 @@ Never write "PDF 已附" unless you verified the sent message actually carries t
 
 ## 3. Hosted Resume URL Recipe
 
-- Put the file at a stable path you control: `https://your-site/resume.pdf` (e.g. `lizliz.xyz/resume.pdf`) or a permissioned/unlisted Drive link.
+- Put the file at a stable path you control: `https://your-site/resume.pdf` (e.g. `https://example.com/resume.pdf`) or a permissioned/unlisted Drive link.
 - Filename should be clean: `姓名-简历.pdf` (no `v3_final_2026` noise).
 - Open the URL in a private window (logged-out) and confirm it loads; check that link sharing is not accidentally exposing a whole folder.
 - Re-check the same negative NDA gate on the hosted file: no confidential client names, internal codenames, unreleased metrics, private tokens.

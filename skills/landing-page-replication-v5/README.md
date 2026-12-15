@@ -1,13 +1,13 @@
 # Landing Page Replication v5 — Skill Pack
 
-Hermes / agent skill for high-fidelity marketing landing replication.
+Portable agent skill for high-fidelity marketing landing replication.
 
 ## Install
 
-1. Copy `skill/` into your agent skills directory as `landing-page-replication-v5/`
-   (e.g. `~/.hermes/skills/web/landing-page-replication-v5/`).
-2. Install script deps: `pip install -r skill/scripts/requirements.txt`
-3. Prefer Chromium + Playwright for Loop 0 capture (see `skill/SKILL.md`).
+1. Copy this folder into your agent skills directory as `landing-page-replication-v5/`
+   (e.g. `~/.agents/skills/landing-page-replication-v5/` or `~/.claude/skills/landing-page-replication-v5/`).
+2. Install script deps: `pip install -r scripts/requirements.txt`
+3. Prefer Chromium + Playwright for Loop 0 capture (see `SKILL.md`).
 
 ## What you get
 
@@ -19,4 +19,4 @@ Hermes / agent skill for high-fidelity marketing landing replication.
 
 Study / internal-only by default. For ship-as-product: composite 3–5 leaders; never copy logos or proprietary imagery.
 
-Not legal advice. See `skill/references/ip-and-fonts.md`.
+Not legal advice. See `references/ip-and-fonts.md`.

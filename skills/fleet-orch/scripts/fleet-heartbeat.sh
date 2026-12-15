@@ -10,10 +10,10 @@
 # env：FLEET_HEARTBEAT_SEC（默认 1200）、FLEET_DIR（默认 ~/fleet-orch，日志落 status.log）
 #      SECRETARY_CARD（默认 ~/fleet-orch/cards/secretary.md，写进消息让秘书按卡巡检）
 set -u
-FLEET=${FLEET_DIR:-/home/liz/fleet-orch}
+FLEET=${FLEET_DIR:-$HOME/fleet-orch}
 LOG=$FLEET/status.log
 SEC=${FLEET_HEARTBEAT_SEC:-1200}
-CARD=${SECRETARY_CARD:-/home/liz/fleet-orch/cards/secretary.md}
+CARD=${SECRETARY_CARD:-$FLEET/cards/secretary.md}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 exec 9>"$FLEET/.heartbeat.lock"

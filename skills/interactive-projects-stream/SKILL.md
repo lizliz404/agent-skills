@@ -1,9 +1,6 @@
 ---
 name: interactive-projects-stream
 description: 交互式项目流 / logo stream / 无限横向内容流 / hover·长按预览 / rAF。Use when building continuous clickable content streams that need collision-safe transport, static interaction mode, user motion controls, accessible previews, and measured performance.
-metadata:
-  hermes:
-    category: creative
 disable-model-invocation: true
 ---
 

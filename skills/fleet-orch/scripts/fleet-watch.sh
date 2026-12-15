@@ -4,7 +4,7 @@
 #
 # Usage:
 #   FLEET_BOSS=t14 FLEET_DIR=~/fleet-orch \
-#   WATCH_PROGRESS='/home/liz/radar-run/*/progress.json' \
+#   WATCH_PROGRESS='$HOME/jobs/*/progress.json' \
 #   EXCLUDE='t14 t19' ./fleet-watch.sh
 #
 # Run it in tmux so it survives: tmux new-session -d -s fleet-watch ./fleet-watch.sh

@@ -1,6 +1,6 @@
 # PROVENANCE (do not delete)
 
-- Source: `/home/liz/Downloads/skills-no-public-url.zip`
+- Source: bundled local archive (`skills-no-public-url.zip`)
   sha256 `c6105d04e1693f6426eddc8d8f759e7c1e3783300273cb2a4a47149e70307e4d`
   (52,977 bytes, received 2026-09-30; local pack, no public URL).
 - Per README.txt inside the zip: `claude-design/` = single-file HTML explainer

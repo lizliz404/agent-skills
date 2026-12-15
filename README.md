@@ -1,15 +1,15 @@
 # Agent Skills
 
-Clone-and-use skill packs for AI coding assistants — Claude Code, Cursor, Codex, Hermes, or any agent that reads a `SKILL.md`. Twenty-two packs in `skills/`, each just a folder. No installers, no frameworks, no signup.
+Clone-and-use skill packs for AI coding assistants — Claude Code, Cursor, Codex, OpenCode, or any agent that reads a `SKILL.md`. Twenty-three packs in `skills/`, each just a folder. No installers, no frameworks, no signup.
 
 Nine packs are also showcased on **[lizliz.xyz/skills](https://lizliz.xyz/skills)**, which links back to these repos.
 
 ```mermaid
 graph TD
-    README["README.md — you are here"] --> SKILLS["skills/ · twenty-two packs<br/>each: SKILL.md + optional scripts/ + references/ (+ evals/)"]
+    README["README.md — you are here"] --> SKILLS["skills/ · twenty-three packs<br/>each: SKILL.md + optional scripts/ + references/ (+ evals/)"]
     SKILLS --> VOICE["Voice & content<br/>doubao-tts · video-script-conversion · talkcut"]
     SKILLS --> VISUAL["Replication & visual<br/>landing-page-replication-v5 · webgl-threejs-background-animation<br/>interactive-projects-stream · design-md-visual-system<br/>visual-explainer · claude-design · html-slides · presentation-logic"]
-    SKILLS --> TOOLS["Data & tooling<br/>job-hunt · seo-master · clerk-auth · feedback-pipeline · typesafe-ai"]
+    SKILLS --> TOOLS["Data & tooling<br/>job-hunt · seo-master · clerk-auth · feedback-pipeline · typesafe-ai · dev-wheel"]
     SKILLS --> NET["Network / infra<br/>ai-native-mihomo · ai-native-proof-ledger · cloudflare-cost-guard · ai-native-cicd"]
     SKILLS --> METHOD["Method & orchestration<br/>fleet-orch · software-factory"]
     SKILLS -.-> SITE["lizliz.xyz/skills"]
@@ -26,7 +26,7 @@ These packs come from real pipelines on lizliz.xyz: they were built to get actua
 
 <p align="center">
   <img src="https://lizliz.xyz/assets/icons/skills/doubao-tts.svg" width="48" alt="Doubao TTS" />
-  <img src="https://lizliz.xyz/assets/icons/skills/geo-job-hunt.svg" width="48" alt="Geo Job Hunt" />
+  <img src="https://lizliz.xyz/assets/icons/skills/geo-job-hunt.svg" width="48" alt="Job Hunt" />
   <img src="https://lizliz.xyz/assets/icons/skills/landing-page-replication-v5.svg" width="48" alt="Landing Page Replication v5" />
   <img src="https://lizliz.xyz/assets/icons/skills/video-script-conversion.svg" width="48" alt="Video Script Conversion" />
   <img src="https://lizliz.xyz/assets/icons/skills/design-md-visual-system.svg" width="48" alt="DESIGN.md Visual System" />
@@ -38,7 +38,7 @@ These packs come from real pipelines on lizliz.xyz: they were built to get actua
 
 - **Doubao TTS** — Turn articles into spoken audio, dual-speaker podcasts, and ASR transcripts via Volcengine 豆包语音 · [doubao-tts/](skills/doubao-tts/)
 - **Talkcut** — Cut talking-head videos: Doubao Speech (豆包语音) per-character ASR → AI keeps only the last take of repeated lines and preserves breathing pauses → localhost strike-through review → ffmpeg render + per-word highlight subtitles + chapter navigation bar · [talkcut/](skills/talkcut/)
-- **Job Hunt** — Pluggable-I/O end-to-end AI job-hunt workflow: CN & global multi-source scouting (open boards + Careers pages + X/Jike vision) → single-source AI resume PDF + hosted resume URL + NDA gate → domain/MX verification → 3-tier anti-5.7.1 outreach (zero-CLI connectors like ChatGPT/Claude/Grok Bot/WorkBuddy with per-client attachment rules, OR `gws` CLI scripts with async bounce probe, OR manual send packet) → reply/bounce triage (optional Amap district fence + Liepin module) · [job-hunt/](skills/job-hunt/)
+- **Job Hunt** — Beginner-friendly, pluggable-I/O AI job-hunt workflow (v7.0.0): CN & global multi-source scouting (open boards + Careers pages + X/即刻 image reading) → clean resume PDF + hosted resume URL + NDA gate → domain/MX verification → anti-5.7.1 paced outreach via zero-CLI connectors (ChatGPT, Claude, Grok Bot, WorkBuddy, 豆包工作, QQ Agent Mail) or optional `gws` CLI scripts → reply & bounce triage · [job-hunt/](skills/job-hunt/)
 - **Landing Replication v5** — Copy a marketing landing page with measurable gates: capture, density, micro-parity, offline behavior probes · [landing-page-replication-v5/](skills/landing-page-replication-v5/)
 - **Video Script Conversion** — Rebuild, refine, and audit spoken-voice scripts from articles — five seconds decide if viewers stay · [video-script-conversion/](skills/video-script-conversion/)
 - **DESIGN.md Visual System** — Write implementation-grade DESIGN.md — YAML tokens plus the judgment prose agents need to ship UI without inventing taste · [design-md-visual-system/](skills/design-md-visual-system/)
@@ -56,6 +56,7 @@ These packs come from real pipelines on lizliz.xyz: they were built to get actua
 - **HTML Slides** — From a confirmed outline, generate 1920×1080 academic HTML slides with a strict template, then optional PPTX assembly · [html-slides/](skills/html-slides/)
 - **Visual Explainer** — Turn processes, SOPs, and system relationships into beginner-friendly SVG/HTML diagrams · [visual-explainer/](skills/visual-explainer/)
 - **TypeSafe AI** — TypeSafe System One (Jev) for typed semantic judgments — yes/no, closed-set choice, ordered score — not text generation · [typesafe-ai/](skills/typesafe-ai/)
+- **Dev Wheel** — Cross-repo wheel lookup, AST search, and workspace indexing via the `dev-wheel` CLI · [dev-wheel/](skills/dev-wheel/)
 - **Fleet Orch** — Supervised overnight fleet of terminal coding agents on one machine: dispatch narrow tasks, watchdog, verify receipts, hand off the boss role · [fleet-orch/](skills/fleet-orch/)
 - **Software Factory** — Decide whether, and how, to industrialize agent work: first-principles invariants, a laziness-ordered ladder, and due diligence on 2026 "AI software factory" practices · 软件工厂打法 · [software-factory/](skills/software-factory/)
 
@@ -78,19 +79,19 @@ git clone https://github.com/lizliz404/agent-skills.git
 
 # Or cherry-pick one pack straight into place
 git clone --depth 1 https://github.com/lizliz404/agent-skills.git
-cp -r agent-skills/skills/doubao-tts ~/.claude/skills/
+cp -r agent-skills/skills/doubao-tts ~/.agents/skills/
 ```
 
 Where "your agent's skills directory" lives:
 
 | Agent | Path |
 |---|---|
+| Universal / Codex / OpenCode / Pi | `~/.agents/skills/` |
 | Claude Code | `~/.claude/skills/` |
 | Cursor | `~/.cursor/skills/` |
-| Hermes | `~/.hermes/skills/` |
-| Codex / others | check the agent's docs — most read `SKILL.md` from a skills folder |
+| Others | check the agent's docs — most read `SKILL.md` from a skills folder |
 
-Some packs need environment variables (`AMAP_MAPS_API_KEY`, `MCP_LIEPIN_API_KEY`, `DOUBAO_API_KEY`) — each pack's README explains what it needs and where to get it.
+Some packs need environment variables (e.g. `DOUBAO_API_KEY`, `CLOUDFLARE_API_TOKEN`, `TELEGRAM_BOT_TOKEN`) — each pack's README or `SKILL.md` explains what it needs and where to get it.
 
 ## Usage
 

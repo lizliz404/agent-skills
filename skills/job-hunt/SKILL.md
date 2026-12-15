@@ -1,35 +1,32 @@
 ---
 name: job-hunt
 description: "Use when running an active job or internship search: sourcing roles, fixing resume attachment delivery or NDA checks, sending paced applications, or triaging replies and bounces. Skip generic career advice and resume polishing."
-version: 6.1.3
-author: Liz + Hermes
+version: 7.0.0
 license: MIT
-metadata:
-  hermes:
-    tags: [jobs, internships, job-hunt, outreach, resume, gmail, gws, dns-mx, triage, x, amap, liepin, mcp]
-    related_skills: [native-mcp]
 disable-model-invocation: true
 ---
 
-# Job Hunt Workflow (`job-hunt` v6.1.3)
+# Job Hunt Workflow (`job-hunt` v7.0.0)
 
 ## Read On Demand
 
 Read only the branch and reference you need for the user's current state. Do not run the whole loop when parts already exist.
 
+**First Turn for Beginners:** When a user simply pastes this link and asks for help job hunting or applying, ask only 3 plain questions: (1) target role & city/remote preference, (2) whether they already have a resume or rough notes, and (3) which AI client & mailbox they use. Do not dump internal jargon (`Tier 1/2/3`, `DoH`, `MX`, `gws`, `NDA gate`) in turn 1 — run those checks quietly under the hood.
+
 - **No target list** → Step 1, then Step 3–4.
 - **Targets, emails unverified** → Step 1.2 + Step 3.
 - **Verified targets + resume PDF/URL + connected mailbox** → Step 4 only.
 - **Replies or bounces arriving** → Step 5 only.
-- **No mailbox connector and no CLI** → Tier 3 packet, or connect a mailbox first.
+- **No mailbox connector and no CLI** → Tier 3 manual packet, or connect a mailbox first.
 
 ## Execution Tiers
 
 | Tier | Runtime | Path |
 |---|---|---|
 | **1 — Connectors / Connected Apps** (default, zero CLI) | ChatGPT, Claude, Grok Bot, WorkBuddy, 豆包工作, QQ Agent Mail | Built-in mailbox connectors + web search + cloud PDF generation. Mailbox and attachment support differ by client; verify before sending. |
-| **2 — Local CLI** (optional) | Claude Code, Codex, Hermes, Pi, Devin, OpenCode with shell + authenticated `gws` | Stdlib Python: `verify_targets_mx.py` → `gws_dispatch.py` → `triage_inbox.py`. |
-| **3 — Manual Packet / Optional Modules** | No connector yet, or strict district geo-fencing / Liepin | Verified target table + per-company drafts + clean PDF for manual send. |
+| **2 — Local CLI** (optional) | Claude Code, Codex, OpenCode, Pi, Devin with shell + authenticated `gws` | Stdlib Python: `verify_targets_mx.py` → `gws_dispatch.py` → `triage_inbox.py`. |
+| **3 — Manual Packet** | No mailbox connector or CLI yet | Verified target table + per-company drafts + clean PDF for manual send. |
 
 Client matrix: [references/connectors-mailboxes.md](references/connectors-mailboxes.md). Tier 2 flags and scripts: [references/cli-gws-dispatch.md](references/cli-gws-dispatch.md).
 
@@ -39,7 +36,7 @@ Client matrix: [references/connectors-mailboxes.md](references/connectors-mailbo
 2. **Trace the official hiring email** on the company's own Careers page, official post, or founder's post.
    - Never guess emails (`hr@`, `jobs@`, `campus@`).
    - Cross-check aggregator mirrors (e.g. `upcv.tech`); they have listed fabricated and typo domains that bounce as `NXDOMAIN`.
-   - No verified email → move the role to the Platform-Only Queue (ATS form / Liepin / Boss / WeChat).
+   - No verified email → move the role to the Platform-Only Queue (ATS form / Liepin web / Boss / WeChat).
 3. **Read X / social images**: founders often put city, role, or email in a photo or poster while the text says nothing. Scan broad hiring intent (`招人`, `找队友`, `looking for`, `join us`, `DM`, `发简历`) and inspect the media: Grok Bot reads X media natively; other agents can fetch JSON + lossless image URLs via `https://api.fxtwitter.com/<handle>/status/<id>` and read them with vision.
 
 Platform `curl` friendliness, V2EX `data-cfemail` decoding, global channels: [references/sourcing-channels.md](references/sourcing-channels.md).
@@ -111,5 +108,4 @@ Tier 2: `python3 scripts/triage_inbox.py --days 7 --sent-log ./sent-log.md --out
 | [references/sourcing-channels.md](references/sourcing-channels.md) | Checking CN platform `curl` access, global channels, mirror-site traps, or X image reading |
 | [references/connectors-mailboxes.md](references/connectors-mailboxes.md) | Choosing a Tier 1 client/mailbox, attachment support, hosted resume URL, Gmail vs Fastmail JMAP vs QQ Mail |
 | [references/cli-gws-dispatch.md](references/cli-gws-dispatch.md) | Running Tier 2 scripts, flags, async bounce probe, script inventory, `gws` quirks |
-| [references/optional-geo-liepin.md](references/optional-geo-liepin.md) | Amap district/commute geo-fencing or Liepin MCP supplemental applying |
-| [README.md](README.md) | Installing, prerequisites, unit tests |
+| [README.md](README.md) | Quick start, prerequisites, unit tests |

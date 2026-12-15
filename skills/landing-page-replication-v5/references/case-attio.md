@@ -10,8 +10,8 @@ Optional evidence appendix. Paths below are environment-specific; treat as histo
 
 **Runtime note:** Attio-class sites are density/nav-morph heavy, not WebGL-tunnel heavy. Still run `capture-runtime.py` — expect `WEBGL_THEATER=false`. Loop 5 still applies (observer nav, reduced-motion, scroll-length usually near 1.0). For WebGL portfolios load `case-haoqi.md` instead.
 
-- Replica: `/home/ubuntu/projects/attio-replica` (16 commits)
-- Recon: `/home/ubuntu/projects/attio-recon` (`index.html` ~1.1MB, `headers.txt`)
+- Replica: `<workspace>/attio-replica` (16 commits)
+- Recon: `<workspace>/attio-recon` (`index.html` ~1.1MB, `headers.txt`)
 
 ## What the recon dump actually contained
 

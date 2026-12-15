@@ -1,6 +1,6 @@
 ---
 name: github-telegram-feedback-pipeline
-description: Add a GitHub Issue + Telegram dual-channel feedback pipeline to any Cloudflare Pages project (FeedbackWidget + Pages Function, graceful degradation). Defaults to Jett bot → GitHub feedback group (-5544201640). Use when adding feedback, a suggest button, issue reporting, or a feedback pipeline.
+description: Add a GitHub Issue + Telegram dual-channel feedback pipeline to any Cloudflare Pages project (FeedbackWidget + Pages Function, graceful degradation). Use when adding feedback, a suggest button, issue reporting, or a feedback pipeline.
 ---
 
 # Feedback Pipeline — CF Pages + GitHub + Telegram
@@ -61,7 +61,7 @@ CF docs and indie posts push **Turnstile + rate limit + honeypot** as the defaul
 
 1. **Security model** — Hot demos put GitHub tokens in `NEXT_PUBLIC_*` or CDN widgets. We refuse that. Function proxy is non-negotiable.
 2. **Deploy model** — Liz ships **Git-connected CF Pages** per product. A shared multi-tenant relay Worker or SaaS dashboard is another moving part and another failure domain.
-3. **Channel model** — Most wheels are GitHub-only, email-only, or TG-only. We need **GitHub issue trail + TG pager** with one-channel-ok, defaulting to Jett → feedback group.
+3. **Channel model** — Most wheels are GitHub-only, email-only, or TG-only. We need **GitHub issue trail + TG pager** with one-channel-ok, routed to your feedback bot and target Telegram group.
 4. **Chrome model** — Marketplace widgets optimize for drop-in FAB and generic skin. Liz products forbid bottom-right emoji pills; feedback sits in **header utilities** with the same motion/a11y contract as the rest of the app.
 5. **Weight** — Screenshot/AI/D1/admin are cool demos and bad default deps for a low-traffic indie matrix. Complexity without external signal = echo chamber.
 6. **Operability** — Agents need env/redeploy/label pitfalls and `attempts[]` diagnostics more than a theme picker.
@@ -72,7 +72,7 @@ CF docs and indie posts push **Turnstile + rate limit + honeypot** as the defaul
 |---|---|
 | Same-origin Pages Function | No CORS circus; one deploy with the site |
 | Dual channel + degrade | TG works while GH label/token is broken and vice versa |
-| Liz defaults wired | Jett + `-5544201640`; per-repo `GITHUB_REPO` |
+| Env-driven defaults | Shared bot token + target `TELEGRAM_CHAT_ID`; per-repo `GITHUB_REPO` |
 | Product chrome contract | Trigger/modal split, fade/pop, Esc/outside/X, no FAB |
 | Fleet-proven copy path | references/ + BrainRush voice + dieline structure |
 | Agent-grade failure text | 503 `missing`, 502 channel detail — not “Something went wrong” |
@@ -126,8 +126,8 @@ Treat the reference Function as frozen while restyling. Do not rename fields, mo
 
 | Key | Default / source | Notes |
 |---|---|---|
-| `TELEGRAM_BOT_TOKEN` | **Jett** — see [telegram-tokens.md](references/telegram-tokens.md) | Default bot for feedback |
-| `TELEGRAM_CHAT_ID` | **`-5544201640`** (GitHub 反馈群) | Default push target |
+| `TELEGRAM_BOT_TOKEN` | Your feedback bot token — see [telegram-tokens.md](references/telegram-tokens.md) | Optional if GitHub-only |
+| `TELEGRAM_CHAT_ID` | Your target Telegram group/channel chat ID (e.g. `-1001234567890`) | Default push target |
 | `GITHUB_TOKEN` | GitHub PAT with **Issues: write** (fine-grained) or classic `repo`/`public_repo` | Optional if Telegram-only |
 | `GITHUB_REPO` | **`owner/repo` — per project** | Never hardcode; ask which repo |
 
@@ -185,12 +185,12 @@ Client may send extra **string** fields; Function should only append known keys 
 
 ## Setting env vars via CF API (no Dashboard click-ops)
 
-Account ID: `afc4504f0abd4f4ac721eb73a6f04650`. Use existing `$CLOUDFLARE_API_TOKEN` from the environment — do not embed token values in docs.
+Set `$CLOUDFLARE_ACCOUNT_ID` and `$CLOUDFLARE_API_TOKEN` in your shell environment — do not embed account IDs or token values in docs.
 
 ```bash
 # 1. List projects (confirm CF project name)
 curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-  "https://api.cloudflare.com/client/v4/accounts/afc4504f0abd4f4ac721eb73a6f04650/pages/projects" \
+  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects" \
   | python3 -c "import sys,json; [print(p['name']) for p in json.load(sys.stdin)['result']]"
 
 # 2. PATCH env (both preview + production). Fill secrets from shell env, not from this file.
@@ -198,14 +198,14 @@ curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
 curl -sS -X PATCH \
   -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   -H "Content-Type: application/json" \
-  "https://api.cloudflare.com/client/v4/accounts/afc4504f0abd4f4ac721eb73a6f04650/pages/projects/{PROJECT_NAME}" \
+  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/{PROJECT_NAME}" \
   -d @- <<EOF
 {
   "deployment_configs": {
     "production": {
       "env_vars": {
         "TELEGRAM_BOT_TOKEN": {"type": "secret_text", "value": "$TELEGRAM_BOT_TOKEN"},
-        "TELEGRAM_CHAT_ID": {"type": "plain_text", "value": "-5544201640"},
+        "TELEGRAM_CHAT_ID": {"type": "plain_text", "value": "$TELEGRAM_CHAT_ID"},
         "GITHUB_TOKEN": {"type": "secret_text", "value": "$GITHUB_TOKEN"},
         "GITHUB_REPO": {"type": "plain_text", "value": "owner/repo"}
       },
@@ -214,7 +214,7 @@ curl -sS -X PATCH \
     "preview": {
       "env_vars": {
         "TELEGRAM_BOT_TOKEN": {"type": "secret_text", "value": "$TELEGRAM_BOT_TOKEN"},
-        "TELEGRAM_CHAT_ID": {"type": "plain_text", "value": "-5544201640"},
+        "TELEGRAM_CHAT_ID": {"type": "plain_text", "value": "$TELEGRAM_CHAT_ID"},
         "GITHUB_TOKEN": {"type": "secret_text", "value": "$GITHUB_TOKEN"},
         "GITHUB_REPO": {"type": "plain_text", "value": "owner/repo"}
       },
@@ -246,7 +246,7 @@ curl -sS -X POST "https://<your-pages-domain>/api/feedback" \
 # Expect: {"ok":true,...} and NO new Telegram/GitHub item
 
 # 3) Empty message → 400
-# 4) Telegram group -5544201640 gets the smoke message
+# 4) Target Telegram group ($TELEGRAM_CHAT_ID) gets the smoke message
 # 5) If GitHub configured: Issues label feedback (or unlabeled after fallback)
 # 6) UI: open widget → send → success; misconfig surfaces missing keys
 ```

@@ -3,7 +3,7 @@
 **Agent:** Cursor Grok 4.5 high
 **Date:** 2026-07-24
 **Input:** 3 audit files (stress-test-composer-2.5 + build-log-composer-2.5 + GAPS.md) + v3 skill full source
-**Output:** `/home/ubuntu/.hermes/skills/web/landing-page-replication-v4/` (25 files)
+**Output:** `<skills-dir>/landing-page-replication-v4/` (25 files)
 
 ## What changed
 

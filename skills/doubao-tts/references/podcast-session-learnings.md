@@ -42,13 +42,14 @@ header[1] = (0b0011 << 4) | 0b0100  # = 0x34 → "unsupported message type (3)"
 ## Python version mismatch with venv
 
 `python3` on the system may point to a different Python than the one with `websockets` installed.
-Always use the full venv path when running podcast/ASR scripts:
+Always point `$VENV_PY` to the virtual environment that has `websockets` installed:
 
 ```bash
-/home/ubuntu/.hermes/hermes-agent/venv/bin/python3 script.py
+VENV_PY="${VENV_PY:-/path/to/venv/bin/python3}"
+"$VENV_PY" script.py
 ```
 
-The `websockets` package is installed in the Hermes venv (Python 3.11.15).
+Ensure `websockets>=14` is installed in that venv (`"$VENV_PY" -m pip install websockets`).
 
 ## ASR as transcript extraction (preferred over re-running podcast API)
 
@@ -69,8 +70,8 @@ ASR speaker IDs ("1", "2") map to podcast roles: dayi starts first (random_order
 Always source `.env` before running:
 
 ```bash
-set -a; . /home/ubuntu/.hermes/profiles/writing/.env; set +a && \
-  /home/ubuntu/.hermes/hermes-agent/venv/bin/python3 script.py
+set -a; . ~/.agents/secrets/doubao-tts.env; set +a && \
+  "${VENV_PY:-python3}" script.py
 ```
 
 The `set -a; ...; set +a` wrapper is essential — plain `source .env` does not export

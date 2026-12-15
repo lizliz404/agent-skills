@@ -8,10 +8,9 @@ description: Turn complex processes, SOPs, role collaboration, data flows, stage
 Content-to-explainer workflow. Rendering grammar is delegated to the
 vendored upstream pack; this skill owns the explaining method.
 
-**Canonical source:** `/home/liz/dev/agent-skills/skills/visual-explainer`
-(a checkout of this repo's `skills/visual-explainer/` directory is the SOT).
+**Canonical source:** `skills/visual-explainer/` in this repository (SOT).
 **Rendering pack (third-party, MIT, read-only):**
-`/home/liz/dev/repos/diagram-design/skills/diagram-design/`
+a local checkout of `diagram-design/skills/diagram-design/`
 (upstream: https://github.com/cathrynlavery/diagram-design).
 Never modify the rendering pack; update it with `git pull` only.
 

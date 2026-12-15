@@ -205,7 +205,7 @@ def main(argv):
                 env[_k] = _v.strip('"')
     except OSError:
         pass
-    fdir = env.get("FLEET_DIR") or "/home/liz/radar-run/fleet"
+    fdir = env.get("FLEET_DIR") or os.path.expanduser("~/fleet-orch")
     if not pid:
         print(f"{mark(False)} watcher     没在跑——状态变化不会通知任何人"
               f"（重建见 {os.path.join(HERE, 'watchdog.sh')} 头注释）")

@@ -9,10 +9,6 @@ description: >-
 version: 1.2.0
 author: Liz (lizliz.xyz)
 license: MIT
-metadata:
-  hermes:
-    tags: [design-md, visual-system, design-tokens, ui, coding-agents, shadcn, stitch]
-    related_skills: [design-md, design-brief-authoring, design-brief-for-image-gen]
 disable-model-invocation: true
 ---
 

@@ -27,17 +27,14 @@
 
 ## Env persistence pattern
 
-Use a canonical secret file plus profile/global `.env.d` symlinks so future sessions do not require manual copy/paste:
+Use a canonical secret file under `~/.agents/secrets/` (mode `600`) or standard environment variables so future sessions do not require manual copy/paste:
 
 ```text
-/home/ubuntu/.hermes/secrets/doubao-tts.env
-/home/ubuntu/.hermes/secrets/elevenlabs.env
-/home/ubuntu/.hermes/profiles/writing/.env.d/*.env -> /home/ubuntu/.hermes/secrets/*.env
-/home/ubuntu/.hermes/profiles/trading/.env.d/*.env -> /home/ubuntu/.hermes/secrets/*.env
-/home/ubuntu/.hermes/.env.d/*.env -> /home/ubuntu/.hermes/secrets/*.env
+~/.agents/secrets/doubao-tts.env
+~/.agents/secrets/elevenlabs.env
 ```
 
-Also mirror the keys into each `.env` when convenient, because some existing scripts only source `.env` and do not load `.env.d` automatically. New scripts should load both.
+Also source `.env` when convenient, because some existing scripts only read already-exported environment variables. New scripts should check process env first, then `~/.agents/secrets/*.env` and `.env`.
 
 ## Article text cleanup rules
 

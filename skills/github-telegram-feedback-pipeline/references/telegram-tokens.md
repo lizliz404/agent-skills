@@ -1,45 +1,45 @@
-# Telegram Bot Tokens
+# Telegram Bot Routing & Secrets Guide
 
-**Do not commit full bot tokens into git or paste them into issues/chats.**
-Read live values from the agent environment / secret store. This file is a **routing map**.
+**Do not commit full bot tokens or private chat IDs into git or paste them into issues/chats.**
+Read live values from your shell environment or secret store (e.g. `~/.agents/secrets/telegram.env`, mode `600`). This file documents the routing pattern.
 
-| Profile | Bot Name | How to resolve token |
+## Example Profile Layout
+
+| Profile | Example Bot Role | How to resolve token |
 |---|---|---|
-| default | Jett | Shell / Hermes secrets for default profile (feedback default) |
-| writing | Orion | writing profile secrets |
-| trading | Raven | trading profile secrets |
+| `default` | `feedback-bot` | Shell env `TELEGRAM_BOT_TOKEN` or `~/.agents/secrets/telegram.env` |
+| `content` | `content-bot` | Separate bot token env var for editorial alerts (optional) |
+| `ops` | `ops-bot` | Separate bot token env var for infrastructure alerts (optional) |
 
-## Chat IDs
+## Resolving Your Chat IDs
 
-| ID | Name | Type |
+Keep your own personal DM and group chat IDs in local env/config rather than in the skill repo:
+
+| Env Var / Role | Example Value | Type |
 |---|---|---|
-| `8706254081` | Liz | DM |
-| `-5272906740` | 生产：Liz肯定能成的 | Group |
-| `-5273930457` | 写作：大作家修炼营 | Group |
-| `-5294945057` | Daily：Liz 在认真生活孜孜以求 | Group |
-| `-5269769084` | 投资：金融世界没人比钱快 | Group |
-| `-5544201640` | GitHub（反馈群） | Group |
+| `TELEGRAM_ADMIN_CHAT_ID` | `<YOUR_DM_CHAT_ID>` | DM |
+| `TELEGRAM_CHAT_ID` | `<FEEDBACK_GROUP_CHAT_ID>` (e.g. `-1001234567890`) | Feedback Group |
 
 ## API Quick Reference
 
-```
+```text
 # Send message to group
-POST https://api.telegram.org/bot{TOKEN}/sendMessage
-Body: {"chat_id": "-5544201640", "text": "Hello", "disable_web_page_preview": true}
+POST https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage
+Body: {"chat_id": "<FEEDBACK_GROUP_CHAT_ID>", "text": "Hello", "disable_web_page_preview": true}
 
-# Get updates (recent messages)
-GET https://api.telegram.org/bot{TOKEN}/getUpdates?limit=10
+# Get updates (recent messages — use to discover a new group's chat ID)
+GET https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?limit=10
 
-# Resolve new invite: add bot to group, then check getUpdates for chat ID
+# Resolve new invite: add bot to group, send one message, then inspect getUpdates for chat.id
 ```
 
 ## Feedback Pipeline Defaults
 
-| Key | Default |
+| Key | Default / Source |
 |---|---|
-| `TELEGRAM_BOT_TOKEN` | **Jett** (default profile) — load from env/secrets, never hardcode in app |
-| `TELEGRAM_CHAT_ID` | `-5544201640` (GitHub 反馈群) |
+| `TELEGRAM_BOT_TOKEN` | Feedback bot token — load from env / CF Pages secrets, never hardcode in app |
+| `TELEGRAM_CHAT_ID` | Target feedback group chat ID — set per project or shared org feedback group |
 | `GITHUB_REPO` | **Per project** (`owner/repo`) — never hardcode in skill |
-| `GITHUB_TOKEN` | PAT with Issues write — Liz GitHub account / project secret |
+| `GITHUB_TOKEN` | GitHub PAT with `Issues: write` — load from env / CF Pages secrets |
 
-Override `TELEGRAM_CHAT_ID` only when the project should notify a different group.
+Override `TELEGRAM_CHAT_ID` whenever a project should notify a dedicated group.

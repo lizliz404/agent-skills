@@ -39,11 +39,11 @@ Always re-encode the source MP3 rather than transcoding a lossy-to-lossy chain i
 2. **Check CF Pages deployment status** (do not assume push = deployed):
 
 ```python
-import json, urllib.request
+import json, os, urllib.request
 
-cf_token = '<from /home/ubuntu/.bashrc: CLOUDFLARE_API_TOKEN>'
-acct_id = 'afc4504f0abd4f4ac721eb73a6f04650'  # Liz's CF account
-proj = 'lizliz-xyz'
+cf_token = os.environ["CLOUDFLARE_API_TOKEN"]
+acct_id = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+proj = os.environ.get("CF_PAGES_PROJECT", "your-pages-project")
 
 def cf_req(path):
     url = 'https://api.cloudflare.com/client/v4/' + path

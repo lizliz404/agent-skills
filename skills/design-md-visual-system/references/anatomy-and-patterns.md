@@ -160,7 +160,7 @@ Honest debts: disabled sidebar, browser support (`color-mix`), animation engine 
 
 ## Genre A vs Google minimal CLI
 
-Bundled Hermes `design-md` / `npx @google/design.md` teaches Google's schema + lint/export.  
+Google's `design-md` CLI (`npx @google/design.md`) teaches Google's schema + lint/export.  
 This skill requires actionable decisions (distinguishing rules, density, applicable CJK, change path and genuine gaps), not corpus-complete length. A short CSS-backed contract can cover them. Lint is useful for portable schema/refs; export only when an actual Tailwind/DTCG consumer exists. A vague vibe paragraph remains insufficient.
 
 ## How to steal a template into a product UI

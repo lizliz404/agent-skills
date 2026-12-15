@@ -7,7 +7,7 @@ Implementation-grade **Genre A** DESIGN.md authoring for coding agents, grounded
 ```
 design-md-visual-system/
 ├── SKILL.md
-├── README-PACK.md          ← this file
+├── README.md               ← this file
 └── references/
     ├── anatomy-and-patterns.md
     ├── quality-rubric.md
@@ -19,7 +19,7 @@ design-md-visual-system/
 
 ## Install
 
-Unpack into your agent skills directory as `design-md-visual-system/` (Hermes / Claude Code / Cursor skills folder — match your runtime).
+Unpack into your agent skills directory as `design-md-visual-system/` (e.g. `~/.agents/skills/`, `~/.claude/skills/`, or `~/.cursor/skills/` — match your runtime).
 
 ## Gold corpus (bundled)
 

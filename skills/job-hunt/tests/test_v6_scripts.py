@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""job-hunt v6.0 新增脚本单元测试与 CLI 冒烟测试（纯 stdlib，全 mock/dry-run）。"""
+"""job-hunt 脚本单元测试与 CLI 冒烟测试（纯 stdlib，全 mock/dry-run）。"""
 from __future__ import annotations
 
 import json
@@ -427,11 +427,12 @@ class TestSkillDocIntegrity(unittest.TestCase):
     def test_skill_frontmatter_and_reference_links(self) -> None:
         skill_dir = Path(__file__).resolve().parent.parent
         skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-        self.assertEqual(len(skill_md.splitlines()) <= 500, True, "SKILL.md must stay under 500 lines")
+        self.assertLessEqual(len(skill_md.splitlines()), 115, "SKILL.md must stay <= 115 lines")
         frontmatter = skill_md.split("---", 2)[1]
         self.assertIn("name: job-hunt", frontmatter)
-        self.assertRegex(frontmatter, r"version:\s*6\.1\.\d+")
+        self.assertRegex(frontmatter, r"version:\s*7\.0\.0\b")
         self.assertRegex(frontmatter, r'description:\s*"Use when ')
+        self.assertNotIn("hermes:", frontmatter.lower())
 
         import re
 
@@ -442,9 +443,7 @@ class TestSkillDocIntegrity(unittest.TestCase):
 
         version = re.search(r"version:\s*([0-9.]+)", frontmatter).group(1)
         readme = (skill_dir / "README.md").read_text(encoding="utf-8")
-        pack = (skill_dir.parent / "README-PACK.md").read_text(encoding="utf-8")
         self.assertIn(f"v{version}", readme)
-        self.assertIn(f"v{version}", pack)
 
 
 class TestCliHelpSmoke(unittest.TestCase):
@@ -453,11 +452,6 @@ class TestCliHelpSmoke(unittest.TestCase):
             "verify_targets_mx.py",
             "gws_dispatch.py",
             "triage_inbox.py",
-            "geo_job_hunt.py",
-            "apply_batch.py",
-            "apply_tracker.py",
-            "ensure_amap_timeout.py",
-            "probe_limit.py",
         ):
             proc = subprocess.run(
                 [sys.executable, str(SCRIPTS_DIR / name), "--help"],

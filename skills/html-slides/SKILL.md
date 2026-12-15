@@ -114,7 +114,7 @@ metadata:
 ```javascript
 // screenshot.cjs — 截图所有slides
 const { chromium } = require('playwright-core');
-// browser: C:/Users/86138/AppData/Local/ms-playwright/chromium-1193/chrome-win/chrome.exe
+// browser: <path-to-playwright-chromium> (or default Playwright chromium)
 // viewport: { width: 1920, height: 1080 }
 // waitForTimeout: 1500ms (等待字体+图表加载)
 ```

@@ -13,7 +13,7 @@ def _load_secret_files() -> None:
     for path in (
         home / ".agents" / "env" / "doubao-tts.env",
         home / ".agents" / "secrets" / "doubao-tts.env",
-        home / ".hermes" / "secrets" / "doubao-tts.env",
+        Path(".env"),
     ):
         if not path.is_file():
             continue

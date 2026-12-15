@@ -8,10 +8,10 @@ Protocol: Volcengine WebSocket V3 binary protocol (message_type=0b0001)
 Endpoint: wss://openspeech.bytedance.com/api/v3/sami/podcasttts
 
 Usage:
-  /home/ubuntu/.hermes/hermes-agent/venv/bin/python3 podcast-generate.py <input.txt> [output.mp3]
+  python3 podcast-generate.py <input.txt> [output.mp3]
 
 Env: DOUBAO_TTS_APP_ID, DOUBAO_TTS_ACCESS_TOKEN
-Requires: websockets (Hermes venv). Prefer set -a; . writing/.env; set +a before run.
+Requires: websockets (`pip install websockets`). Prefer `set -a; . ~/.agents/secrets/doubao-tts.env; set +a` (or `. .env`) before run.
 """
 
 import asyncio

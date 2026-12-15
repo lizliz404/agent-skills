@@ -3,7 +3,7 @@
 **Agent:** Cursor Grok 4.5
 **Date:** 2026-07-24
 **Input:** v4 skill tree + `references/audit-v5-liz.md` (P0/P1/P2)
-**Output:** `/home/ubuntu/.hermes/skills/web/landing-page-replication-v5/`
+**Output:** `<skills-dir>/landing-page-replication-v5/`
 **Constraint:** v4 directory untouched
 
 ## What changed

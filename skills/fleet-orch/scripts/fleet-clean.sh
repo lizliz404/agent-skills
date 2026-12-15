@@ -9,7 +9,7 @@
 # 日志：$FLEET_DIR/status.log 落 CLEAN 行（清了什么/剩多少）；越线但白名单无能清项→记 GUARD-ESC
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-FLEET=${FLEET_DIR:-/home/liz/fleet-orch}
+FLEET=${FLEET_DIR:-$HOME/fleet-orch}
 LOG=$FLEET/status.log
 STATE_DIR=${FLEET_STATE_DIR:-$HERE/.fleet-state}
 ALERT_STATE=$STATE_DIR/clean-guard-esc.last

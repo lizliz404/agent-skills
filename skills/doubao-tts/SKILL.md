@@ -2,12 +2,7 @@
 name: doubao-tts
 description: "Use for Doubao/Volcengine article audio (TTS), dual-speaker podcasts, ASR transcripts, or 语音妙记/智能妙记 for separate interview recordings. Covers text cleaning, V1/V3 endpoints, Flash/Standard ASR, native minutes with timestamps/summaries/chapters/todo/Q&A, private delivery and query-only recovery, lizliz.xyz publish paths, and ElevenLabs fallback routing."
 version: 1.3.0
-author: Hermes Agent
 license: MIT
-metadata:
-  hermes:
-    tags: [tts, asr, podcast, doubao, volcengine, audio, speech, lizliz]
-    related_skills: [elevenlabs-tts]
 disable-model-invocation: true
 ---
 
@@ -28,7 +23,7 @@ Do **not** start on the old console for new setups — it is harder to navigate.
 1. Open the [火山引擎豆包语音新版控制台](https://console.volcengine.com/speech/new/overview?projectName=default).
 2. Top up / activate the speech products you need (TTS, ASR, Podcast, etc.).
 3. Create or copy a single **API Key** from the new console's API Key management.
-4. Store it as `DOUBAO_API_KEY` (canonical) in the writing-profile secrets path below. Alias `DOUBAO_SPEECH_API_KEY` / legacy `DOUBAO_TTS2_API_KEY` are accepted.
+4. Store it as `DOUBAO_API_KEY` (canonical) in your environment or secrets file below. Alias `DOUBAO_SPEECH_API_KEY` / legacy `DOUBAO_TTS2_API_KEY` are accepted.
 5. Hand the key to the agent. If auth or product routing is unclear, also hand the [豆包语音产品简介 / 能力总览文档](https://docs.volcengine.com/docs/6561/163032) (or the relevant API page from [References / 参考文献](#references--参考文献)).
 
 **One key, many services:** After topping up on the new console, that API Key is the credential for TTS, ASR (speech→text), Podcast generation, and related 豆包语音 calls that accept `X-Api-Key`. You no longer need a separate App ID + Access Token pair **for new-console workflows**.
@@ -67,23 +62,20 @@ Secrets stay out of this file. Record variable names and paths only.
 Canonical secrets + lookup order (first hit wins):
 
 ```text
-# Windows / multi-agent hub (preferred on this machine)
+# Standard environment variables (preferred)
+DOUBAO_API_KEY=...
+
+# Cross-agent secrets hub (Linux / macOS / Windows)
+~/.agents/env/doubao-tts.env
+~/.agents/secrets/doubao-tts.env
+~/.agents/secrets/elevenlabs.env
 %USERPROFILE%\.agents\secrets\doubao-tts.env
 %USERPROFILE%\.agents\secrets\elevenlabs.env
-
-# Hermes writing-profile path (Linux / Hermes agents; keep as mirror)
-~/.hermes/secrets/doubao-tts.env
-~/.hermes/secrets/elevenlabs.env
-~/.hermes/profiles/writing/.env.d/*.env -> ~/.hermes/secrets/*.env
-~/.hermes/profiles/trading/.env.d/*.env -> ~/.hermes/secrets/*.env
-~/.hermes/.env.d/*.env -> ~/.hermes/secrets/*.env
 ```
 
-**Best practice:** put the real secret once under `~/.agents/secrets/` so Cursor / Claude / Codex / other agents sharing `~/.agents/skills` can all find it; mirror the same file to `~/.hermes/secrets/` if Hermes scripts still hard-code that path. Do not commit secrets into the skill folder.
+**Best practice:** export secrets via your shell/environment or place them once under `~/.agents/secrets/` (mode `600`) so Cursor / Claude Code / Codex / OpenCode / other agents sharing `~/.agents/skills` can all find them. Do not commit secrets into the skill folder.
 
-Also mirror into profile `.env` when convenient (older scripts only source `.env`). New scripts should load `.env` and `.env.d/*.env`, and should also try `~/.agents/secrets/*.env` before failing.
-
-Writing-profile home: `/home/ubuntu/.hermes/profiles/writing/.env`
+Project `.env` files are also supported (older scripts only read already-exported env vars). New scripts should read process env first, then `~/.agents/env/*.env`, `~/.agents/secrets/*.env`, and `.env` before failing.
 
 ### Preferred: single API Key (new console)
 
@@ -120,7 +112,7 @@ Do **not** put the API Key into the V1 `Bearer;` header or the Access Token into
 Shell export gotcha — plain `source .env` may not export to child Python:
 
 ```bash
-set -a; . /home/ubuntu/.hermes/profiles/writing/.env; set +a
+set -a; . ~/.agents/secrets/doubao-tts.env; set +a
 ```
 
 Presence check (no secret dump):
@@ -236,8 +228,8 @@ Automated: `scripts/strip-for-tts.py`.
 **Skill dir:**
 
 ```bash
-SKILL_DIR="$HOME/.hermes/profiles/writing/skills/media/doubao-tts"
-VENV_PY="/home/ubuntu/.hermes/hermes-agent/venv/bin/python3"
+SKILL_DIR="${SKILL_DIR:-$HOME/.agents/skills/doubao-tts}"
+VENV_PY="${VENV_PY:-python3}"   # Python with `websockets` installed for podcast WS
 ```
 
 1. Clean: `python3 "$SKILL_DIR/scripts/strip-for-tts.py" <final.md> /tmp/<slug>-tts.txt`
@@ -449,7 +441,7 @@ Details: `references/volcengine-audio-ecosystem.md`. Search Volcengine docs befo
 
 ### Runtime & publish
 12. Scripts path: use `$SKILL_DIR/scripts/`, not writing-repo `scripts/`.
-13. Podcast/ASR need Hermes venv Python (`websockets`).
+13. Podcast WS requires a Python environment with `websockets` installed (`$VENV_PY`).
 14. Regenerating good audio only for provenance without being asked.
 15. Claiming deploy before site has both MP3 + Markdown link and CF Pages actually succeeded (CI green ≠ Pages deployed; 25 MiB trap).
 16. Expecting bundled scripts to read `DOUBAO_API_KEY` already — they still use legacy App ID / Access Token until migrated.
@@ -474,8 +466,8 @@ Details: `references/volcengine-audio-ecosystem.md`. Search Volcengine docs befo
 ## Scripts & local references
 
 ```bash
-SKILL_DIR="$HOME/.hermes/profiles/writing/skills/media/doubao-tts"
-VENV_PY="/home/ubuntu/.hermes/hermes-agent/venv/bin/python3"
+SKILL_DIR="${SKILL_DIR:-$HOME/.agents/skills/doubao-tts}"
+VENV_PY="${VENV_PY:-python3}"   # Python with `websockets` installed for podcast WS
 ```
 
 | Path | Role |
@@ -544,7 +536,7 @@ Split from `doubao-elevenlabs-tts`. Fallback skill: `elevenlabs-tts`.
 
 ### 2026-07-30 audit → v1.1.0
 
-- Restructured to Hermes best-practice shape: Overview, When to Use (+ don'ts), product sections, organized Pitfalls, Verification Checklist.
+- Restructured to standard Agent Skills shape: Overview, When to Use (+ don'ts), product sections, organized Pitfalls, Verification Checklist.
 - Completed frontmatter: `version`, `author`, `license`, `tags`, `related_skills`; description now starts with `Use when`.
 - Verified V1/Flash/Standard/Podcast endpoints against official docs; confirmed `Bearer;` and Flash resource `volc.bigasr.auc_turbo`.
 - Added V3 streaming matrix (bidirectional / unidirectional WS / HTTP Chunked / SSE) + `references/tts-streaming-v3.md`.

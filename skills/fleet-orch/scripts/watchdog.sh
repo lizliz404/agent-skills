@@ -2,11 +2,11 @@
 # fleet watcher（通用，不限夜班）：状态迁移时 hc send 通知 FLEET_BOSS；每 10 分钟快照进 status.log
 #
 # env 契约：
-#   FLEET_DIR   盘面目录，默认 /home/liz/radar-run/fleet；域仓按域固定不带日期（如 npd/），不随班轮换
+#   FLEET_DIR   盘面目录，默认 $HOME/fleet-orch；域仓按域固定不带日期（如 npd/），不随班轮换
 #   FLEET_BOSS     默认通知端点（hc 地址）；不设则只落日志不发消息
 #   FLEET_BOSS_MAP 分群路由 "cwd前缀=hc地址;..."：t* 迁移/消失通知按终端 cwd 最长前缀投递，
 #                  未命中回落 FLEET_BOSS；job/tmux/reports/guard 等全局项只走 FLEET_BOSS。
-#                  例：FLEET_BOSS_MAP="/home/liz/dev/cfe-app=t288;/home/liz/dev/shelf-radar=t287"
+#                  例：FLEET_BOSS_MAP="$HOME/dev/app-a=t288;$HOME/dev/app-b=t287"
 #   域/包工头解析：fleet-boss <域>（同目录）——卡片汇报写 `hc send "$(fleet-boss cfe)"`，
 #                  换届自动跟随当期 *boss* 终端，不要硬编码 tXXX
 #   EXCLUDE     逗号或空白分隔的 hc 地址：不进 .cur-state、不参与迁移通知（本班 boss+外班）
@@ -17,7 +17,7 @@
 #   （FLEET_DIR/FLEET_BOSS/FLEET_BOSS_MAP/EXCLUDE 四件套收在 <repo>/fleet.env——换班/加域改这一份）
 # 停：tmux kill-session -t fleet-watch（watchdog 是窗格主进程；别在窗格里 C-c，会话即死）
 # 派生入口：fleet-spawn（同目录）——kind/name/--cwd/--model/--no-parent，自动带 bypass flag + herdr.space label
-FLEET=${FLEET_DIR:-/home/liz/radar-run/fleet}
+FLEET=${FLEET_DIR:-$HOME/fleet-orch}
 exec 9>"$FLEET/.watchdog.lock"
 flock -n 9 || { echo "watchdog: $FLEET 已有 watcher 在跑" >&2; exit 1; }
 STATE=$FLEET/notify-state.txt
@@ -96,13 +96,16 @@ for t in json.load(sys.stdin).get('terminals',[]):
   echo "wash-foreman	${s:-dead}" >> "$now"
   s2=$(herdr --session default pane list 2>/dev/null | python3 -c "import json,sys;p=[x for x in json.load(sys.stdin)['result']['panes'] if x['pane_id']!='w6:p39'];print(','.join(x['pane_id']+':'+x.get('agent_status','?') for x in p) if p else 'none')" 2>/dev/null)
   echo "legacy-others	${s2:-none}" >> "$now"
-  # 3) 采集任务 progress.json 的 status 字段 + mtime
-  for f in /home/liz/radar-run/*/progress.json; do
-    d=$(basename $(dirname "$f"))
-    st=$(python3 -c "import json;print(json.load(open('$f')).get('status','?'))" 2>/dev/null)
-    mt=$(stat -c %Y "$f" 2>/dev/null)
-    echo "job:$d	$st:$mt" >> "$now"
-  done
+  # 3) 采集任务 progress.json 的 status 字段 + mtime（通过 WATCH_PROGRESS 指定 glob，默认跳过）
+  if [ -n "${WATCH_PROGRESS:-}" ]; then
+    for f in $WATCH_PROGRESS; do
+      [ -f "$f" ] || continue
+      d=$(basename "$(dirname "$f")")
+      st=$(python3 -c "import json;print(json.load(open('$f')).get('status','?'))" 2>/dev/null)
+      mt=$(stat -c %Y "$f" 2>/dev/null)
+      echo "job:$d	$st:$mt" >> "$now"
+    done
+  fi
   # 4) tmux 会话清单
   tmux ls 2>/dev/null | cut -d: -f1 | while read s; do echo "tmux:$s	live"; done >> "$now"
   # 5) fleet 报告文件数

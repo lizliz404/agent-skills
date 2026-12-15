@@ -2,10 +2,6 @@
 name: video-script-conversion
 description: "Use when Liz asks article→口播脚本 conversion, 修整/实录修整已有口语稿, or audit/compare candidate scripts."
 version: 0.3.3
-metadata:
-  hermes:
-    tags: [writing, video-script, short-video, hook, liz-voice, chinese]
-    related_skills: [liz-writes, writing-pipeline, dbs-content]
 disable-model-invocation: true
 ---
 
@@ -206,7 +202,7 @@ Liz 的 feedback 若结论是「结构已收敛，缺的是把已有素材补进
    - **英文专名会抬高「含标点总字符」**：`AI psychosis` / `echo chamber` / `Simulator` 等每个字母计 1；汉字 770 左右时总字符常摸到 950 上限。以汉字估时长为主；总字符略超 10–20 可接受，**不要为压总字符而砍掉锚点金句**。
    - **`HARD_WORDS` 命中 ≠ 自动删除**：脚本会旗标「意淫/自慰」等。若来自 Liz 绿气泡/原诊且是骨架锐度，**裁决保留 + 可裁剪点写审核替换句**；只有无来源的猎奇添加才砍。CHECK_WORDS 默认列表是 geo-job 遗留，跨题材时以本稿金句自建核对，勿被 MISS 误导。
 6. **AUDIT-REPORT 交付格式**：结论先行 → 逐条对账表（含拍板清单核验表）→ 已处理项核验（不重审仅确认未破坏）→ 设计决策 → 待拍板项 → 硬原则自检。工作例：`references/patch-list-refine-geo-job-2026-08.md`。
-7. **双轨合并裁决（Hermes subagent + Cursor 各做一版时）**：
+7. **双轨合并裁决（两个独立 Agent 各做一版时）**：
    - 每轨独立交付 AUDIT-REPORT（逐条对账表）+ 新版脚本；**两轨对账互证 = 补丁清单的第二次收敛验证**——无串通达成同一裁决即强信号，直接合。
    - 合并文档解剖：结论 → **缝合版全文（可直接念）** → 共识表（无串通收敛点）→ 分歧+裁决表（每行：两版 → 裁决 → 理由，不和稀泥）→ 待拍板残留项 → 字数实测 → 文件索引。
    - **换词指令的落点 = 原句位置**：feedback 说「把 X 换成 Y」时，Y 留在 X 原来的 beat（「爽感陷阱」句替换 v0.1 落地原句，就留在落地），除非有结构理由才挪位。

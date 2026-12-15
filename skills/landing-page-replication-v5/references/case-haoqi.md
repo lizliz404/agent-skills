@@ -9,7 +9,7 @@
 Evidence appendix from Composer 2.5 audit (2026-07-23) + V4.1 / v5 build logs.
 Paths are environment-specific; treat as historical proof.
 
-- Replica: `/home/ubuntu/projects/haoqi-replica`
+- Replica: `<workspace>/haoqi-replica`
 - Docs: `docs/SIGNAL.md`, `docs/GAPS.md`, `docs/stress-test-composer-2.5-2026-07-23.md`, `docs/build-log-composer-2.5-2026-07-23.md`
 - Recon: `recon/assets.json` (canvas 2160×1350), `recon/offsets.json` (`maxScroll: 12319`)
 
