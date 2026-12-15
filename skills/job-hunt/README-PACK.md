@@ -1,6 +1,6 @@
-# job-hunt v6.1.2 完整包
+# job-hunt v6.1.3 完整包
 
-升级日期：2026-12-15 · 生产真源版本：**v6.1.2**
+升级日期：2026-12-15 · 生产真源版本：**v6.1.3**
 
 ## 版本线
 
@@ -11,15 +11,16 @@
 | v6.0.0 | 定位重构为端到端 AI 求职工作流（多渠道挖掘 → MX 预检 → `gws` 防风控直投 → 收件箱回执/退信分流）；高德地理围栏与猎聘 MCP 降级为可选子模块；新增 `verify_targets_mx.py`、`gws_dispatch.py`、`triage_inbox.py` 与单元测试套件 |
 | **v6.1.0** | **升级为「海纳百川」可插拔 I/O 架构 + 渐进式披露重构**：明确猎聘不再是锚点，输入开放覆盖中/海外公开渠道 + X/即刻读图 + 官网直查；补齐轻量化单源 AI 简历 PDF + NDA 正负向校验步骤；输出解绑 `gws` 强制依赖，顶部新增三档执行路由（Tier 1 零 CLI 个人 Agent + Gmail 连接器 / Tier 2 终端 CLI 脚本含异步退信探针 / Tier 3 人工兜底与可选模块），把大段平台表、CLI 参数与高德/猎聘细节拆入 `skill/references/`，让较弱或轻量级 Agent 也能顺畅执行 |
 | **v6.1.1** | **连接器事实纠偏 + 附件路径补齐**：实测核对 ChatGPT / Claude / Grok Bot / WorkBuddy / 豆包工作 / QQ Agent Mail 的邮箱与附件能力（ChatGPT 与 Claude 原生 Gmail 连接器不能直接加发新 PDF；Grok Bot、WorkBuddy QQ 邮箱、QQ Agent Mail 可带附件；豆包工作有 QQ 邮箱连接器但无 Gmail）；新增 `references/connectors-mailboxes.md` 能力矩阵与 Gmail vs Fastmail JMAP vs QQ 邮箱对比；简历步骤强制同时托管公开 HTTPS 链接，避免“画完 PDF 却没附上” |
-| **v6.1.2** | **10× First-Principles 路由收紧**：YAML description 写清触发/不触发边界；顶部新增最小条件检查与分支入口（已有目标 + 简历 + 邮箱直接只开 Step 4；只缺核查开 Step 2；只做分流开 Step 5），明确目标是拿到真实对话而非机械跑完 Steps 1→5，避免对已满足条件的用户重复走全流程 |
+| **v6.1.2** | **按需路由收紧**：YAML description 写清触发/不触发边界；顶部新增最小条件检查与分支入口（已有目标 + 简历 + 邮箱直接只开 Step 4；只缺核查开 Step 2；只做分流开 Step 5），明确目标是拿到真实对话而非机械跑完 Steps 1→5，避免对已满足条件的用户重复走全流程 |
+| **v6.1.3** | **去冗余精简**：删除口号式标题与重复的连接器叙述；`SKILL.md` 压缩为约 115 行纯操作路线（按需读取分支、三档执行、Step 1–5、按需引用表）；连接器能力矩阵、附件路径与 Gmail/Fastmail JMAP 对比统一指向 `references/connectors-mailboxes.md`；版本号同步至 6.1.3 |
 
 ## 包结构
 
 ```
 job-hunt/
 ├── README-PACK.md                 ← 本文件
-├── skill/                         ← 生产真源 v6.1.2（可直接部署）
-│   ├── SKILL.md                   精简主入口（10× 第一性原理 + 最小路径表 + 三档路由器 + Step 1–5 分支 + 停止红线 + 按需引用表）
+├── skill/                         ← 生产真源 v6.1.3（可直接部署）
+│   ├── SKILL.md                   精简主入口（按需读取分支 + 三档执行表 + Step 1–5 + 按需引用表）
 │   ├── README.md                  三档门槛说明、安装、依赖、安全红线与冒烟指引
 │   ├── .gitignore                 部署后 git init 用
 │   ├── references/                渐进式披露按需参考（单层直链）

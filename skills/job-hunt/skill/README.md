@@ -1,8 +1,8 @@
-# job-hunt · 安装与快速开始（v6.1.2）
+# job-hunt · 安装与快速开始（v6.1.3）
 
 **一份轻量的「探路图谱 + 避坑 Guidelines」，而不是一套死板的 CLI 脚手架**：多源挖掘（中文 + 海外公开渠道 + X/即刻读图 + 普通 Web Search）→ 轻量化 AI 简历 PDF（HTML/TOML 或云电脑直接画）+ 公开简历链接与 NDA 门禁 → 投前域名核验 → **优先走 Connectors / Connected Apps（Gmail / QQ 邮箱，附件能力按客户端区别处理），可选本地 `gws` CLI**，并保留高德区县地理围栏与猎聘 MCP 作为可选模块。
 
-完整执行路由、文案规范与防 `5.7.1` 护栏见 `SKILL.md`（v6.1.2）；按需加载的参考文档在 `references/`（连接器与邮箱选型见 `references/connectors-mailboxes.md`）。最小路径：已有目标 + 简历 + 邮箱就只开 Step 4，只缺邮箱核查就只开 Step 2/5，不必从头跑完 Steps 1→5。
+完整执行路由、文案规范与防 `5.7.1` 护栏见 `SKILL.md`（v6.1.3）；按需加载的参考文档在 `references/`（连接器与邮箱选型见 `references/connectors-mailboxes.md`）。最小路径：已有目标 + 简历 + 邮箱就只开 Step 4，只缺邮箱核查就只开 Step 3，只做分流就只开 Step 5，不必从头跑完 Steps 1→5。
 
 ---
 
