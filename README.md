@@ -38,7 +38,7 @@ These packs come from real pipelines on lizliz.xyz: they were built to get actua
 
 - **Doubao TTS** — Turn articles into spoken audio, dual-speaker podcasts, and ASR transcripts via Volcengine 豆包语音 · [doubao-tts/](skills/doubao-tts/)
 - **Talkcut** — Cut talking-head videos: Doubao Speech (豆包语音) per-character ASR → AI keeps only the last take of repeated lines and preserves breathing pauses → localhost strike-through review → ffmpeg render + per-word highlight subtitles + chapter navigation bar · [talkcut/](skills/talkcut/)
-- **Job Hunt** — End-to-end AI job-hunt workflow: multi-channel target scouting (aggregators + official sites + X founder graph/vision) → DNS MX preflight → anti-5.7.1 `gws` direct outreach → inbox bounce/reply triage (optional Amap district fence + Liepin module) · [job-hunt/](skills/job-hunt/)
+- **Job Hunt** — Pluggable-I/O end-to-end AI job-hunt workflow: CN & global multi-source scouting (open boards + Careers pages + X/Jike vision) → single-source AI resume PDF + hosted resume URL + NDA gate → domain/MX verification → 3-tier anti-5.7.1 outreach (zero-CLI connectors like ChatGPT/Claude/Grok Bot/WorkBuddy with per-client attachment rules, OR `gws` CLI scripts with async bounce probe, OR manual send packet) → reply/bounce triage (optional Amap district fence + Liepin module) · [job-hunt/](skills/job-hunt/)
 - **Landing Replication v5** — Copy a marketing landing page with measurable gates: capture, density, micro-parity, offline behavior probes · [landing-page-replication-v5/](skills/landing-page-replication-v5/)
 - **Video Script Conversion** — Rebuild, refine, and audit spoken-voice scripts from articles — five seconds decide if viewers stay · [video-script-conversion/](skills/video-script-conversion/)
 - **DESIGN.md Visual System** — Write implementation-grade DESIGN.md — YAML tokens plus the judgment prose agents need to ship UI without inventing taste · [design-md-visual-system/](skills/design-md-visual-system/)
@@ -101,7 +101,7 @@ Use the landing-page-replication-v5 skill to copy https://example.com — captur
 ```
 
 ```text
-用 job-hunt 技能：扫杭州近 3 个月活跃 AI 初创实习直投邮箱，跑 MX 预检，按人类直投规范用 gws 分批发送并追踪回复。
+用 job-hunt 技能：从公开渠道和 X 扫杭州/远程活跃 AI 初创官方直投邮箱，检查简历 PDF 的 NDA 词与目标域名，按人类直投规范用当前可用的 Gmail 连接器或 gws 分批发送并分流回复/退信。
 ```
 
 Each pack's `SKILL.md` starts with a workflow map, so the agent knows what to do without you spelling it out every time.

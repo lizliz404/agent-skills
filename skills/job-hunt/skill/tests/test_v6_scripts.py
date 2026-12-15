@@ -421,6 +421,32 @@ class TestAsyncBounceBreaker(unittest.TestCase):
         self.assertEqual(report["results"][1]["status"], "ABORTED_CIRCUIT_BREAKER")
 
 
+class TestSkillDocIntegrity(unittest.TestCase):
+    """Mechanical guards for the skill docs: frontmatter, link targets, size budget."""
+
+    def test_skill_frontmatter_and_reference_links(self) -> None:
+        skill_dir = Path(__file__).resolve().parent.parent
+        skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(len(skill_md.splitlines()) <= 500, True, "SKILL.md must stay under 500 lines")
+        frontmatter = skill_md.split("---", 2)[1]
+        self.assertIn("name: job-hunt", frontmatter)
+        self.assertRegex(frontmatter, r"version:\s*6\.1\.\d+")
+        self.assertRegex(frontmatter, r'description:\s*"Use when ')
+
+        import re
+
+        links = re.findall(r"\]\((references/[^)]+\.md)\)", skill_md)
+        self.assertTrue(links, "SKILL.md should link its references")
+        for rel in set(links):
+            self.assertTrue((skill_dir / rel).is_file(), f"missing reference file: {rel}")
+
+        version = re.search(r"version:\s*([0-9.]+)", frontmatter).group(1)
+        readme = (skill_dir / "README.md").read_text(encoding="utf-8")
+        pack = (skill_dir.parent / "README-PACK.md").read_text(encoding="utf-8")
+        self.assertIn(f"v{version}", readme)
+        self.assertIn(f"v{version}", pack)
+
+
 class TestCliHelpSmoke(unittest.TestCase):
     def test_all_scripts_help(self) -> None:
         for name in (
