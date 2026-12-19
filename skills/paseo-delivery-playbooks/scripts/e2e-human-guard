@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""e2e-human-guard: mechanical real-human session sampler and structural E2E gate.
+
+Replaces prose E2E behavioral reminders with two deterministic checks:
+  1. `sample`: pulls real multi-turn human session cadence from a read-only
+     SQLite DB, Postgres mirror (via read-only psql), or JSON/JSONL export,
+     filtering out [AI-TEST], demo, and onboarding rows.
+  2. `validate`: programmatically validates a completed E2E transcript against
+     multi-turn human structure, anti-megascript Turn 1 limits, session
+     hygiene, live F5 persistence, shared_read, and optional sampled baseline.
+"""
+
+import argparse
+import datetime
+import json
+import random
+import re
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "e2e.human.guard/v1"
+
+EXCLUDE_TITLE_RE = re.compile(r"(\[AI-TEST|\[演示\]|onboarding|smoke\s*test|synthetic)", re.I)
+AI_TEST_SUFFIX_RE = re.compile(r"\[AI-TEST[^\]]*\]\s*$")
+AI_TEST_PREFIX_RE = re.compile(r"^\s*\[AI-TEST", re.I)
+
+STAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("multi_page_layout", re.compile(r"(第一页|第二页|第三页|第[123]页|page\s*1.*page\s*2|A4|竖版|横版|封面)", re.I)),
+    ("image_generation", re.compile(r"(生图|出图|素胚|变体|配色|场景图|render|generate\s+image|variant)", re.I)),
+    ("quote_table", re.compile(r"(报价表|规格表|SKU|MOQ|FOB|quote\s*table|pricing\s*table|spec\s*sheet)", re.I)),
+    ("selling_points", re.compile(r"(卖点|亮点|话术|selling\s*points|value\s*prop)", re.I)),
+    ("export_action", re.compile(r"(导出|pptx|pdf|xlsx|download|export)", re.I)),
+]
+
+SYNTHETIC_THEATER_RE = re.compile(
+    r"(\$1\.95.*44%|44%.*\$1\.95|(脱敏|遮蔽|redact).*(底价|毛利|margin|cost)|(底价|毛利).*(脱敏|防泄密))",
+    re.I,
+)
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_text_from_payload(payload: Any) -> str:
+    if isinstance(payload, str):
+        stripped = payload.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                return _extract_text_from_payload(json.loads(stripped))
+            except Exception:
+                return stripped
+        return stripped
+    if isinstance(payload, dict):
+        for key in ("text", "content", "message", "prompt", "query"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, list):
+                joined = " ".join(_extract_text_from_payload(x) for x in val).strip()
+                if joined:
+                    return joined
+    if isinstance(payload, list):
+        return " ".join(_extract_text_from_payload(x) for x in payload).strip()
+    return ""
+
+
+def _classify_stages(text: str) -> list[str]:
+    return [name for name, pat in STAGE_PATTERNS if pat.search(text)]
+
+
+def _summarize_human_session(session_id: str, title: str, user_turns: list[str]) -> dict[str, Any]:
+    lengths = [len(t.strip()) for t in user_turns if t.strip()]
+    short_turns = sum(1 for n in lengths if n <= 70)
+    stages_per_turn = [_classify_stages(t) for t in user_turns]
+    return {
+        "session_id": str(session_id),
+        "title_length": len(title or ""),
+        "turns_count": len(lengths),
+        "turn_char_lengths": lengths,
+        "turn1_chars": lengths[0] if lengths else 0,
+        "median_turn_chars": round(float(statistics.median(lengths)), 1) if lengths else 0.0,
+        "max_turn_chars": max(lengths) if lengths else 0,
+        "short_steer_turns": short_turns,
+        "turn1_stage_tags": stages_per_turn[0] if stages_per_turn else [],
+        "stage_arc": stages_per_turn,
+    }
+
+
+def _is_eligible_human_session(title: str, is_onboarding: bool, user_turns: list[str], min_turns: int) -> bool:
+    if is_onboarding:
+        return False
+    if title and EXCLUDE_TITLE_RE.search(title):
+        return False
+    clean_turns = [t.strip() for t in user_turns if t and t.strip()]
+    return len(clean_turns) >= min_turns
+
+
+def _load_sessions_from_sqlite(db_path: Path, min_turns: int) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        raise FileNotFoundError(f"SQLite DB not found: {db_path}")
+    con = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "sessions" not in tables or "session_messages" not in tables:
+            raise ValueError(f"DB missing sessions/session_messages tables (found: {sorted(tables)})")
+
+        sess_cols = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
+        msg_cols = {row[1] for row in con.execute("PRAGMA table_info(session_messages)")}
+        onboard_expr = "COALESCE(is_onboarding, 0)" if "is_onboarding" in sess_cols else "0"
+        text_col = "payload" if "payload" in msg_cols else ("content" if "content" in msg_cols else None)
+        if not text_col:
+            raise ValueError(f"session_messages lacks payload/content column (found: {sorted(msg_cols)})")
+
+        rows = con.execute(
+            f"SELECT id, COALESCE(title, '') AS title, {onboard_expr} AS is_onboarding FROM sessions ORDER BY rowid DESC"
+        ).fetchall()
+
+        eligible: list[dict[str, Any]] = []
+        for row in rows:
+            sid = str(row["id"])
+            title = str(row["title"] or "")
+            is_ob = bool(row["is_onboarding"])
+            msg_rows = con.execute(
+                f"SELECT {text_col} FROM session_messages WHERE session_id = ? AND LOWER(role) = 'user' ORDER BY seq ASC, id ASC",
+                (sid,),
+            ).fetchall()
+            turns = [_extract_text_from_payload(m[0]) for m in msg_rows]
+            turns = [t for t in turns if t]
+            if _is_eligible_human_session(title, is_ob, turns, min_turns):
+                eligible.append(_summarize_human_session(sid, title, turns))
+        return eligible
+    finally:
+        con.close()
+
+
+def _load_sessions_from_postgres(dsn: str, min_turns: int) -> list[dict[str, Any]]:
+    if not shutil.which("psql"):
+        raise RuntimeError("psql binary not found on PATH for --postgres-url sampling")
+    sql = """
+    SET default_transaction_read_only = on;
+    SELECT json_agg(row_to_json(t)) FROM (
+      SELECT s.id, COALESCE(s.title, '') AS title, COALESCE(s.is_onboarding, false) AS is_onboarding,
+        (SELECT json_agg(m.payload ORDER BY m.seq ASC, m.id ASC)
+         FROM session_messages m
+         WHERE m.session_id = s.id AND LOWER(m.role) = 'user') AS user_payloads
+      FROM sessions s
+      ORDER BY s.updated_at DESC
+      LIMIT 400
+    ) t;
+    """
+    r = subprocess.run(
+        ["psql", dsn, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", sql],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"psql query failed rc={r.returncode}: {(r.stderr or '').strip()[:200]}")
+    raw = (r.stdout or "").strip()
+    if not raw or raw == "null":
+        return []
+    rows = json.loads(raw)
+    eligible: list[dict[str, Any]] = []
+    for row in rows:
+        sid = str(row.get("id") or "")
+        title = str(row.get("title") or "")
+        is_ob = bool(row.get("is_onboarding", False))
+        turns = [_extract_text_from_payload(p) for p in (row.get("user_payloads") or [])]
+        turns = [t for t in turns if t]
+        if _is_eligible_human_session(title, is_ob, turns, min_turns):
+            eligible.append(_summarize_human_session(sid, title, turns))
+    return eligible
+
+
+def _load_sessions_from_json(path: Path, min_turns: int) -> list[dict[str, Any]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"JSON corpus not found: {path}")
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        items = json.loads(text)
+    elif text.startswith("{") and "\n" not in text:
+        obj = json.loads(text)
+        items = obj.get("sessions", [obj]) if isinstance(obj, dict) else []
+    else:
+        items = [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    eligible: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("session_id") or item.get("id") or f"row-{idx}")
+        title = str(item.get("title") or item.get("session_title") or "")
+        is_ob = bool(item.get("is_onboarding", False))
+        raw_turns = item.get("user_turns")
+        if raw_turns is None and isinstance(item.get("messages"), list):
+            raw_turns = [
+                _extract_text_from_payload(m.get("payload", m.get("content", m.get("text"))))
+                for m in item["messages"]
+                if isinstance(m, dict) and str(m.get("role", "")).lower() == "user"
+            ]
+        turns = [_extract_text_from_payload(t) for t in (raw_turns or [])]
+        turns = [t for t in turns if t]
+        if _is_eligible_human_session(title, is_ob, turns, min_turns):
+            eligible.append(_summarize_human_session(sid, title, turns))
+    return eligible
+
+
+def cmd_sample(args: argparse.Namespace) -> int:
+    sources = [bool(args.sqlite), bool(args.postgres_url), bool(args.json_corpus)]
+    if sum(sources) != 1:
+        print("e2e-human-guard sample: specify exactly one of --sqlite, --postgres-url, or --json-corpus", file=sys.stderr)
+        return 2
+
+    if args.sqlite:
+        source_kind = "sqlite"
+        eligible = _load_sessions_from_sqlite(Path(args.sqlite).expanduser(), args.min_turns)
+    elif args.postgres_url:
+        source_kind = "postgres"
+        eligible = _load_sessions_from_postgres(args.postgres_url, args.min_turns)
+    else:
+        source_kind = "json_corpus"
+        eligible = _load_sessions_from_json(Path(args.json_corpus).expanduser(), args.min_turns)
+
+    if not eligible:
+        out = {
+            "schema_version": SCHEMA_VERSION,
+            "sampled_at": _utc_now(),
+            "source_kind": source_kind,
+            "eligible_count": 0,
+            "samples": [],
+            "error": "no eligible multi-turn human sessions found",
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 1
+
+    rng = random.Random(args.seed)
+    k = min(args.count, len(eligible))
+    picked = rng.sample(eligible, k) if len(eligible) > k else list(eligible)
+
+    p50_turns = round(float(statistics.median(s["turns_count"] for s in picked)), 1)
+    p50_turn1 = round(float(statistics.median(s["turn1_chars"] for s in picked)), 1)
+    p50_median = round(float(statistics.median(s["median_turn_chars"] for s in picked)), 1)
+
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "sampled_at": _utc_now(),
+        "source_kind": source_kind,
+        "eligible_count": len(eligible),
+        "sample_count": len(picked),
+        "envelope": {
+            "median_turns": p50_turns,
+            "median_turn1_chars": p50_turn1,
+            "median_turn_chars": p50_median,
+            "recommended_turn1_cap": max(95, min(160, int(round(p50_turn1 * 2.5)))),
+            "recommended_median_cap": max(80, min(140, int(round(p50_median * 2.2)))),
+        },
+        "samples": picked,
+    }
+    rendered = json.dumps(out, ensure_ascii=False, indent=2)
+    if args.out:
+        Path(args.out).expanduser().write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    tpath = Path(args.transcript).expanduser()
+    if not tpath.is_file():
+        print(f"e2e-human-guard validate: transcript not found: {tpath}", file=sys.stderr)
+        return 2
+    data = json.loads(tpath.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        print("e2e-human-guard validate: transcript must be a JSON object", file=sys.stderr)
+        return 2
+
+    baseline = None
+    baseline_ids: set[str] = set()
+    max_turn1_chars = args.max_turn1_chars
+    max_median_chars = args.max_median_chars
+
+    if args.baseline:
+        bpath = Path(args.baseline).expanduser()
+        baseline = json.loads(bpath.read_text(encoding="utf-8"))
+        for s in baseline.get("samples", []):
+            if s.get("session_id"):
+                baseline_ids.add(str(s["session_id"]))
+        env = baseline.get("envelope") or {}
+        if env.get("recommended_turn1_cap") and args.max_turn1_chars == 140:
+            max_turn1_chars = int(env["recommended_turn1_cap"])
+        if env.get("recommended_median_cap") and args.max_median_chars == 120:
+            max_median_chars = int(env["recommended_median_cap"])
+
+    raw_turns = data.get("user_turns")
+    if raw_turns is None and isinstance(data.get("messages"), list):
+        raw_turns = [
+            _extract_text_from_payload(m.get("payload", m.get("content", m.get("text"))))
+            for m in data["messages"]
+            if isinstance(m, dict) and str(m.get("role", "")).lower() == "user"
+        ]
+    turns = [_extract_text_from_payload(t) for t in (raw_turns or [])]
+    turns = [t for t in turns if t]
+
+    violations: list[str] = []
+    lengths = [len(t) for t in turns]
+    turns_count = len(turns)
+    turn1_chars = lengths[0] if lengths else 0
+    median_chars = round(float(statistics.median(lengths)), 1) if lengths else 0.0
+    turn1_stages = _classify_stages(turns[0]) if turns else []
+    followup_short = sum(1 for n in lengths[1:] if n <= 70)
+
+    if turns_count < args.min_turns:
+        violations.append(f"turns_count={turns_count} below multi-turn floor ({args.min_turns})")
+
+    if turns:
+        if turn1_chars > max_turn1_chars:
+            violations.append(
+                f"turn 1 has {turn1_chars} chars (cap {max_turn1_chars}): looks like a single-shot megascript"
+            )
+        if len(turn1_stages) >= 3:
+            violations.append(
+                f"turn 1 packs {len(turn1_stages)} workflow stages ({', '.join(turn1_stages)}): split into natural multi-turn flow"
+            )
+        if median_chars > max_median_chars:
+            violations.append(
+                f"median turn length is {median_chars} chars (cap {max_median_chars})"
+            )
+        if turns_count >= 2 and followup_short == 0:
+            violations.append("no short follow-up steer turn (<= 70 chars) found after turn 1")
+        if len(set(t.lower() for t in turns)) < turns_count:
+            violations.append("duplicate identical user turns detected")
+        for idx, t in enumerate(turns, start=1):
+            if SYNTHETIC_THEATER_RE.search(t):
+                violations.append(f"turn {idx} contains synthetic cost/margin redaction theater")
+
+    title = str(data.get("session_title") or data.get("title") or "").strip()
+    if not title:
+        violations.append("missing session_title")
+    else:
+        if AI_TEST_PREFIX_RE.search(title):
+            violations.append("session_title must place [AI-TEST ...] at the end, not the start")
+        if not AI_TEST_SUFFIX_RE.search(title):
+            violations.append("session_title missing trailing [AI-TEST ...] suffix")
+
+    session_url = str(data.get("session_url") or "").strip()
+    if not session_url.startswith("https://"):
+        violations.append("missing or non-https session_url")
+
+    live_sha = str(data.get("live_sha") or "").strip()
+    if not live_sha:
+        violations.append("missing live_sha bound to /health release")
+
+    if data.get("f5_persisted") is not True:
+        violations.append("f5_persisted must be true")
+    if data.get("shared_read") is not True:
+        violations.append("shared_read must be true")
+
+    sample_id = str(data.get("human_sample_id") or "").strip()
+    if (args.require_sample or baseline_ids) and not sample_id:
+        violations.append("missing human_sample_id referencing sampled real human baseline")
+    elif baseline_ids and sample_id not in baseline_ids:
+        violations.append(f"human_sample_id {sample_id!r} not in sampled baseline ({sorted(baseline_ids)})")
+
+    if "visual_child_selectable_count" in data:
+        try:
+            vcs = int(data["visual_child_selectable_count"])
+            if vcs > 0:
+                violations.append(f"P0 visual_child_selectable_count={vcs} (must be 0 on full-bleed visual pages)")
+        except (TypeError, ValueError):
+            violations.append("visual_child_selectable_count must be an integer")
+
+    verdict = {
+        "schema_version": SCHEMA_VERSION,
+        "validated_at": _utc_now(),
+        "passed": len(violations) == 0,
+        "turns_count": turns_count,
+        "metrics": {
+            "turn1_chars": turn1_chars,
+            "turn1_cap": max_turn1_chars,
+            "turn1_stages": turn1_stages,
+            "median_turn_chars": median_chars,
+            "median_cap": max_median_chars,
+            "short_followup_turns": followup_short,
+        },
+        "human_sample_id": sample_id or None,
+        "live_sha": live_sha or None,
+        "violations": violations,
+    }
+    print(json.dumps(verdict, ensure_ascii=False, indent=2))
+    return 0 if verdict["passed"] else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="e2e-human-guard",
+        description="Mechanical real-human E2E session sampler and structural transcript validator.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_s = sub.add_parser("sample", help="Sample real human multi-turn session cadence from DB or JSON export")
+    sp_s.add_argument("--sqlite", help="Path to read-only SQLite DB (sessions + session_messages)")
+    sp_s.add_argument("--postgres-url", help="Postgres DSN queried via read-only psql transaction")
+    sp_s.add_argument("--json-corpus", help="Path to JSON or JSONL export of real human sessions")
+    sp_s.add_argument("--count", type=int, default=3, help="Number of sessions to sample (default: 3)")
+    sp_s.add_argument("--min-turns", type=int, default=3, help="Minimum user turns per real session (default: 3)")
+    sp_s.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible sampling")
+    sp_s.add_argument("--out", help="Optional output file path for baseline JSON")
+
+    sp_v = sub.add_parser("validate", help="Validate an E2E run transcript against structural human invariants")
+    sp_v.add_argument("transcript", help="Path to E2E run transcript JSON")
+    sp_v.add_argument("--baseline", help="Optional baseline JSON generated by `e2e-human-guard sample`")
+    sp_v.add_argument("--min-turns", type=int, default=3, help="Minimum user turns required (default: 3)")
+    sp_v.add_argument("--max-turn1-chars", type=int, default=140, help="Max Turn 1 char count (default: 140)")
+    sp_v.add_argument("--max-median-chars", type=int, default=120, help="Max median turn char count (default: 120)")
+    sp_v.add_argument("--require-sample", action="store_true", help="Fail if human_sample_id is absent")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "sample":
+            return cmd_sample(args)
+        if args.cmd == "validate":
+            return cmd_validate(args)
+    except Exception as exc:
+        print(f"e2e-human-guard error: {exc}", file=sys.stderr)
+        return 2
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

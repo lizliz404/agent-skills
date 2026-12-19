@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""env-truth-probe: Turn 1 executable world-state probe and repo probe dispatcher.
+
+Discovery order (unless --no-delegate is set):
+  1. <repo>/ops/env_truth.py
+  2. <repo>/env-truth (executable)
+  3. Built-in universal read-only probe emitting schema env.truth/v1
+
+Strictly read-only. Never prints tokens, passwords, or cookies. Never touches
+personal Chrome (:9222) or port 8799.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "env.truth/v1"
+NODE_PASEO_CANDIDATES = (
+    Path.home() / ".local/share/mise/installs/node/latest/bin/paseo",
+)
+URL_CRED_RE = re.compile(r"(https?://)[^/@\s]+@")
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _run(cmd: list[str], cwd: Path | None = None, timeout: float = 8.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+
+
+def _sanitize_remote(url: str | None) -> str | None:
+    if not url:
+        return None
+    return URL_CRED_RE.sub(r"\1", url.strip())
+
+
+def _sha_match(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    a_c, b_c = a.strip().lower(), b.strip().lower()
+    return a_c == b_c or a_c.startswith(b_c) or b_c.startswith(a_c)
+
+
+def _find_git_root(target: Path) -> Path | None:
+    r = _run(["git", "-C", str(target), "rev-parse", "--show-toplevel"], timeout=5.0)
+    if r and r.returncode == 0 and r.stdout.strip():
+        return Path(r.stdout.strip()).resolve()
+    return None
+
+
+def _probe_git(repo_dir: Path) -> dict[str, Any]:
+    root = _find_git_root(repo_dir)
+    if not root:
+        return {"is_git": False, "root": None}
+
+    def g(*args: str) -> str | None:
+        r = _run(["git", "-C", str(root), *args], timeout=5.0)
+        return r.stdout.strip() if r and r.returncode == 0 and r.stdout.strip() else None
+
+    branch = g("symbolic-ref", "--short", "HEAD") or g("rev-parse", "--abbrev-ref", "HEAD")
+    head_sha = g("rev-parse", "HEAD")
+    origin_main = g("rev-parse", "origin/main") or g("rev-parse", "refs/remotes/origin/master")
+    origin_url = _sanitize_remote(g("remote", "get-url", "origin"))
+
+    status_r = _run(["git", "-C", str(root), "status", "--porcelain"], timeout=5.0)
+    dirty_lines = [line for line in (status_r.stdout.splitlines() if status_r and status_r.returncode == 0 else []) if line.strip()]
+
+    wt_r = _run(["git", "-C", str(root), "worktree", "list", "--porcelain"], timeout=5.0)
+    worktrees: list[dict[str, str | None]] = []
+    if wt_r and wt_r.returncode == 0:
+        cur: dict[str, str | None] = {}
+        for line in wt_r.stdout.splitlines() + [""]:
+            if not line.strip():
+                if cur.get("path"):
+                    worktrees.append(cur)
+                cur = {}
+            elif line.startswith("worktree "):
+                cur["path"] = line[len("worktree "):].strip()
+            elif line.startswith("HEAD "):
+                cur["head"] = line[len("HEAD "):].strip()[:10]
+            elif line.startswith("branch "):
+                cur["branch"] = line[len("branch "):].strip().removeprefix("refs/heads/")
+
+    return {
+        "is_git": True,
+        "root": str(root),
+        "origin": origin_url,
+        "branch": branch,
+        "head_sha": head_sha,
+        "origin_main_sha": origin_main,
+        "dirty_files": len(dirty_lines),
+        "worktrees_count": len(worktrees),
+        "worktrees": worktrees[:12],
+    }
+
+
+def _probe_paseo(repo_dir: Path) -> dict[str, Any]:
+    paseo_json = repo_dir / "paseo.json"
+    scripts: list[str] = []
+    if paseo_json.is_file():
+        try:
+            data = json.loads(paseo_json.read_text(encoding="utf-8"))
+            raw_scripts = data.get("scripts")
+            if isinstance(raw_scripts, dict):
+                scripts = sorted(str(k) for k in raw_scripts)
+            elif isinstance(raw_scripts, list):
+                scripts = [str(s.get("name")) for s in raw_scripts if isinstance(s, dict) and s.get("name")]
+        except Exception:
+            scripts = ["<invalid paseo.json>"]
+
+    path_paseo = shutil.which("paseo")
+    path_resolved = str(Path(path_paseo).resolve()) if path_paseo else None
+    appimage_on_path = bool(path_resolved and path_resolved.endswith(".AppImage"))
+
+    node_cli = None
+    for cand in NODE_PASEO_CANDIDATES:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            node_cli = str(cand)
+            break
+    if not node_cli and path_paseo and not appimage_on_path:
+        node_cli = path_paseo
+
+    return {
+        "paseo_json_exists": paseo_json.is_file(),
+        "workspace_scripts": scripts,
+        "node_cli": node_cli,
+        "path_paseo": path_resolved,
+        "appimage_on_path": appimage_on_path,
+    }
+
+
+def _http_json_get(url: str, connect_s: int = 3, max_s: int = 8) -> tuple[int | None, dict[str, Any] | None, str | None]:
+    r = _run(
+        [
+            "curl",
+            "-sS",
+            "--connect-timeout",
+            str(connect_s),
+            "--max-time",
+            str(max_s),
+            "-w",
+            "\n%{http_code}",
+            url,
+        ],
+        timeout=float(max_s + 2),
+    )
+    if r is None:
+        return None, None, "curl timeout or execution error"
+    if r.returncode != 0:
+        return None, None, (r.stderr or f"curl rc={r.returncode}").strip()[:140]
+    parts = r.stdout.rsplit("\n", 1)
+    body = parts[0].strip() if len(parts) == 2 else r.stdout.strip()
+    try:
+        code = int(parts[1].strip()) if len(parts) == 2 else None
+    except ValueError:
+        code = None
+    try:
+        parsed = json.loads(body) if body else None
+    except Exception:
+        parsed = None
+    return code, parsed if isinstance(parsed, dict) else None, None
+
+
+def _probe_runtime(skip_network: bool) -> dict[str, Any]:
+    disk_free_gb = None
+    try:
+        st = os.statvfs(str(Path.home()))
+        disk_free_gb = round(st.f_bavail * st.f_frsize / 1e9, 2)
+    except OSError:
+        pass
+
+    mem_avail_mib = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    mem_avail_mib = round(kb / 1024, 1)
+                    break
+    except Exception:
+        pass
+
+    chrome_9223: dict[str, Any] = {"endpoint": "http://127.0.0.1:9223", "reachable": False, "browser": None}
+    magpie: dict[str, Any] = {"endpoint": "http://127.0.0.1:3425", "reachable": False, "model_count": None}
+
+    if not skip_network:
+        code, data, _ = _http_json_get("http://127.0.0.1:9223/json/version", connect_s=1, max_s=2)
+        if code == 200 and data:
+            chrome_9223["reachable"] = True
+            chrome_9223["browser"] = data.get("Browser")
+
+        mcode, mdata, _ = _http_json_get("http://127.0.0.1:3425/v1/models", connect_s=1, max_s=2)
+        if mcode == 200 and mdata and isinstance(mdata.get("data"), list):
+            magpie["reachable"] = True
+            magpie["model_count"] = len(mdata["data"])
+
+    return {
+        "disk_free_gb": disk_free_gb,
+        "mem_avail_mib": mem_avail_mib,
+        "e2e_chrome_9223": chrome_9223,
+        "magpie_gateway": magpie,
+    }
+
+
+def _probe_databases(repo_dir: Path) -> list[dict[str, Any]]:
+    search_dirs = [repo_dir, repo_dir / "data", repo_dir / "webui" / "state", repo_dir / "state"]
+    found: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if not p.is_file():
+                continue
+            if p.suffix in (".db", ".sqlite", ".sqlite3"):
+                rp = p.resolve()
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                try:
+                    st = p.stat()
+                    mtime = datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
+                    found.append({
+                        "path": str(p.relative_to(repo_dir)) if p.is_relative_to(repo_dir) else str(p),
+                        "size_bytes": st.st_size,
+                        "mtime": mtime,
+                    })
+                except OSError:
+                    pass
+    return found[:12]
+
+
+def _probe_production(health_url: str | None, origin_main_sha: str | None, skip_network: bool) -> dict[str, Any] | None:
+    if not health_url:
+        return None
+    if skip_network:
+        return {"health_url": health_url, "skipped": True}
+    code, data, err = _http_json_get(health_url, connect_s=3, max_s=8)
+    live_release = None
+    if data:
+        for key in ("release", "git_sha", "sha", "commit", "version"):
+            if data.get(key):
+                live_release = str(data[key]).strip()
+                break
+    drift = None
+    if live_release and origin_main_sha:
+        drift = not _sha_match(live_release, origin_main_sha)
+    return {
+        "health_url": health_url,
+        "http_status": code,
+        "live_release": live_release,
+        "drift_from_origin_main": drift,
+        "error": err,
+    }
+
+
+def _delegate_if_present(repo_dir: Path, as_json: bool, extra_args: list[str]) -> int | None:
+    candidates = [
+        (repo_dir / "ops" / "env_truth.py", [sys.executable]),
+        (repo_dir / "env-truth", []),
+    ]
+    for path, prefix in candidates:
+        if path.is_file() and (prefix or os.access(path, os.X_OK)):
+            cmd = [*prefix, str(path)]
+            if as_json and "--json" not in extra_args:
+                cmd.append("--json")
+            cmd.extend(extra_args)
+            r = subprocess.run(cmd, cwd=str(repo_dir))
+            return r.returncode
+    return None
+
+
+def _render_human(payload: dict[str, Any]) -> str:
+    git = payload["git"]
+    paseo = payload["paseo"]
+    rt = payload["runtime"]
+    prod = payload.get("production")
+    lines = [f"ENV TRUTH ({payload['probed_at']}) repo={payload['repo']}"]
+    if git.get("is_git"):
+        lines.append(
+            f"  git        branch={git.get('branch')} head={(git.get('head_sha') or '-')[:10]} "
+            f"origin/main={(git.get('origin_main_sha') or '-')[:10]} "
+            f"dirty={git.get('dirty_files')} worktrees={git.get('worktrees_count')}"
+        )
+    else:
+        lines.append("  git        not a git repository")
+    if prod:
+        if prod.get("skipped"):
+            lines.append(f"  prod       skipped ({prod['health_url']})")
+        else:
+            lines.append(
+                f"  prod       http={prod.get('http_status')} live={(prod.get('live_release') or '-')[:10]} "
+                f"drift={prod.get('drift_from_origin_main')} url={prod['health_url']}"
+            )
+    lines.append(
+        f"  paseo      paseo.json={paseo['paseo_json_exists']} "
+        f"scripts={','.join(paseo['workspace_scripts']) or '-'} "
+        f"node_cli={paseo['node_cli'] or 'missing'}"
+    )
+    lines.append(
+        f"  runtime    disk_free={rt.get('disk_free_gb')}GB mem_avail={rt.get('mem_avail_mib')}MiB "
+        f"chrome_9223={rt['e2e_chrome_9223']['reachable']} magpie={rt['magpie_gateway']['reachable']}"
+    )
+    if payload["databases"]:
+        db_str = ", ".join(f"{d['path']}({d['size_bytes']}B)" for d in payload["databases"][:4])
+        lines.append(f"  databases  {db_str}")
+    if payload["warnings"]:
+        lines.append("  warnings   " + " | ".join(payload["warnings"]))
+    else:
+        lines.append("  warnings   none")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="env-truth-probe",
+        description="Turn 1 executable world-state probe (delegates to ops/env_truth.py or ./env-truth when present).",
+    )
+    p.add_argument("--repo", default=os.getcwd(), help="Target repository directory (default: cwd)")
+    p.add_argument("--json", dest="as_json", action="store_true", help="Emit env.truth/v1 JSON")
+    p.add_argument("--health-url", default=os.environ.get("ENV_TRUTH_HEALTH_URL"), help="Optional production /health URL")
+    p.add_argument("--no-delegate", action="store_true", help="Skip repo ops/env_truth.py delegation and run built-in probe")
+    p.add_argument("--skip-network", action="store_true", help="Skip local HTTP probes (9223, magpie, health-url)")
+    args, unknown = p.parse_known_args(argv)
+
+    repo_dir = Path(args.repo).expanduser().resolve()
+    if not repo_dir.is_dir():
+        print(f"env-truth-probe: directory not found: {repo_dir}", file=sys.stderr)
+        return 2
+
+    if not args.no_delegate:
+        delegated_rc = _delegate_if_present(repo_dir, args.as_json, unknown)
+        if delegated_rc is not None:
+            return delegated_rc
+
+    git = _probe_git(repo_dir)
+    paseo = _probe_paseo(repo_dir)
+    runtime = _probe_runtime(args.skip_network)
+    databases = _probe_databases(repo_dir)
+    prod = _probe_production(args.health_url, git.get("origin_main_sha"), args.skip_network)
+
+    warnings: list[str] = []
+    if git.get("is_git") and git.get("branch") in ("main", "master") and (git.get("dirty_files") or 0) > 0:
+        warnings.append(f"main branch has {git['dirty_files']} uncommitted changes")
+    if prod and prod.get("drift_from_origin_main") is True:
+        warnings.append(
+            f"prod release {(prod.get('live_release') or '-')[:10]} differs from origin/main "
+            f"{(git.get('origin_main_sha') or '-')[:10]}"
+        )
+    if prod and prod.get("error"):
+        warnings.append(f"health probe failed: {prod['error']}")
+    if paseo.get("appimage_on_path"):
+        warnings.append("PATH paseo resolves to AppImage; use Node paseo CLI for JSON automation")
+    if runtime.get("disk_free_gb") is not None and runtime["disk_free_gb"] < 8.0:
+        warnings.append(f"low disk free: {runtime['disk_free_gb']}GB")
+    if runtime.get("mem_avail_mib") is not None and runtime["mem_avail_mib"] < 2048.0:
+        warnings.append(f"low available memory: {runtime['mem_avail_mib']}MiB")
+    if not args.skip_network and not runtime["e2e_chrome_9223"]["reachable"]:
+        warnings.append("isolated E2E Chrome :9223 is not running")
+
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "probed_at": _utc_now(),
+        "repo": repo_dir.name,
+        "repo_path": str(repo_dir),
+        "delegated": False,
+        "git": git,
+        "paseo": paseo,
+        "runtime": runtime,
+        "databases": databases,
+        "production": prod,
+        "warnings": warnings,
+    }
+
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(_render_human(payload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

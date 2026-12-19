@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""paseo-ledger: typed append-only run ledger and deterministic status renderer.
+
+Replaces sprawling markdown receipts and prose handoffs with a compact JSONL
+event log (plus optional lockless atomic drop-files in `<ledger>.d/`),
+version-bound staleness checks, Paseo workspace.metadata patch export, and a
+one-screen dashboard for human operators and cold-start agents.
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "paseo.ledger/v1"
+DEFAULT_LEDGER_DIR = Path.home() / ".local" / "state" / "paseo-ledger"
+
+EVENT_KINDS = ("probe", "task", "qa", "decision", "handoff")
+TASK_STATUSES = ("open", "in_progress", "pr_open", "verified", "merged", "blocked", "closed")
+ACTIVE_TASK_STATUSES = ("open", "in_progress", "pr_open", "blocked")
+EVIDENCE_BUCKETS = ("live_verified", "local_only", "diagnosed", "unverified")
+QA_VERDICTS = ("PASS_9OF10", "CONTINUE_LOOP", "BLOCKED_EXTERNAL")
+DECISION_STATUSES = ("open", "decided", "superseded")
+DECISION_CATEGORIES = (
+    "product_fork",
+    "money_billing",
+    "irreversible_prod",
+    "external_account",
+)
+HANDOFF_REASONS = ("context_reset", "shift_end", "blocked", "completed")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
+
+
+class LedgerValidationError(ValueError):
+    """Raised when a ledger record violates schema or structural invariants."""
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha_match(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    a_clean = a.strip().lower()
+    b_clean = b.strip().lower()
+    if not a_clean or not b_clean:
+        return False
+    return a_clean == b_clean or a_clean.startswith(b_clean) or b_clean.startswith(a_clean)
+
+
+def _short_sha(sha: str | None) -> str:
+    if not sha:
+        return "-"
+    return sha.strip()[:10]
+
+
+def _resolve_ledger_path(campaign: str | None, ledger: str | None) -> Path:
+    if ledger:
+        return Path(ledger).expanduser().resolve()
+    base = Path(os.environ.get("PASEO_LEDGER_DIR", str(DEFAULT_LEDGER_DIR))).expanduser()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", (campaign or "default").strip()).strip("-") or "default"
+    return (base / f"{slug}.jsonl").resolve()
+
+
+def _require_str(rec: dict[str, Any], key: str, max_len: int = 240) -> str:
+    val = rec.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise LedgerValidationError(f"missing or empty string field: {key}")
+    cleaned = val.strip()
+    if len(cleaned) > max_len:
+        raise LedgerValidationError(f"field {key} exceeds {max_len} chars ({len(cleaned)})")
+    return cleaned
+
+
+def _optional_str(rec: dict[str, Any], key: str, max_len: int = 240) -> str | None:
+    val = rec.get(key)
+    if val is None or val == "":
+        return None
+    if not isinstance(val, str):
+        raise LedgerValidationError(f"field {key} must be a string")
+    cleaned = val.strip()
+    if len(cleaned) > max_len:
+        raise LedgerValidationError(f"field {key} exceeds {max_len} chars ({len(cleaned)})")
+    return cleaned
+
+
+def _string_list(rec: dict[str, Any], key: str, max_items: int = 20, max_len: int = 200) -> list[str]:
+    val = rec.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise LedgerValidationError(f"field {key} must be a list of strings")
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip():
+            raise LedgerValidationError(f"field {key} contains empty or non-string entry")
+        s = item.strip()
+        if len(s) > max_len:
+            raise LedgerValidationError(f"entry in {key} exceeds {max_len} chars")
+        out.append(s)
+    if len(out) > max_items:
+        raise LedgerValidationError(f"field {key} exceeds max {max_items} items")
+    return out
+
+
+def _compute_event_id(rec: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {k: v for k, v in rec.items() if k != "event_id"},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def validate_and_normalize_record(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise LedgerValidationError("record must be a JSON object")
+    schema = raw.get("schema", SCHEMA_VERSION)
+    if schema != SCHEMA_VERSION:
+        raise LedgerValidationError(f"unsupported schema: {schema}")
+    kind = raw.get("kind")
+    if kind not in EVENT_KINDS:
+        raise LedgerValidationError(f"invalid kind {kind!r}; expected one of {', '.join(EVENT_KINDS)}")
+    ts = _optional_str(raw, "ts", 40) or _utc_now()
+    rec_id = _require_str(raw, "id", 96)
+    if not SAFE_ID_RE.match(rec_id):
+        raise LedgerValidationError(f"invalid id {rec_id!r}; use [A-Za-z0-9._:/-] only")
+
+    norm: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "kind": kind,
+        "id": rec_id,
+        "ts": ts,
+    }
+
+    if kind == "probe":
+        norm["repo"] = _require_str(raw, "repo", 200)
+        norm["branch"] = _optional_str(raw, "branch", 120)
+        norm["head_sha"] = _require_str(raw, "head_sha", 64)
+        norm["origin_main_sha"] = _optional_str(raw, "origin_main_sha", 64)
+        norm["live_sha"] = _optional_str(raw, "live_sha", 64)
+        drift = raw.get("drift")
+        if drift is None and norm["origin_main_sha"] and norm["live_sha"]:
+            drift = not _sha_match(norm["origin_main_sha"], norm["live_sha"])
+        norm["drift"] = bool(drift) if drift is not None else False
+        norm["warnings"] = _string_list(raw, "warnings", max_items=15, max_len=200)
+
+    elif kind == "task":
+        status = _require_str(raw, "status", 32)
+        if status not in TASK_STATUSES:
+            raise LedgerValidationError(f"invalid task status {status!r}; expected {', '.join(TASK_STATUSES)}")
+        bucket = _optional_str(raw, "evidence_bucket", 32) or "unverified"
+        if bucket not in EVIDENCE_BUCKETS:
+            raise LedgerValidationError(
+                f"invalid evidence_bucket {bucket!r}; expected {', '.join(EVIDENCE_BUCKETS)}"
+            )
+        if status in ("verified", "merged") and bucket == "unverified":
+            raise LedgerValidationError(
+                f"task status {status!r} cannot have evidence_bucket='unverified'"
+            )
+        norm["status"] = status
+        norm["evidence_bucket"] = bucket
+        norm["summary"] = _require_str(raw, "summary", 240)
+        norm["repo"] = _optional_str(raw, "repo", 160)
+        norm["branch"] = _optional_str(raw, "branch", 120)
+        norm["pr"] = _optional_str(raw, "pr", 240)
+        norm["head_sha"] = _optional_str(raw, "head_sha", 64)
+        norm["owner"] = _optional_str(raw, "owner", 80)
+        norm["checks"] = _string_list(raw, "checks", max_items=15, max_len=160)
+        norm["next_action"] = _optional_str(raw, "next_action", 180)
+
+    elif kind == "qa":
+        role = _optional_str(raw, "role", 64) or "e2e-human"
+        live_sha = _require_str(raw, "live_sha", 64)
+        scores_raw = raw.get("scores")
+        if not isinstance(scores_raw, dict) or not scores_raw:
+            raise LedgerValidationError("qa record requires a non-empty scores object")
+        scores: dict[str, float] = {}
+        for k, v in scores_raw.items():
+            if not isinstance(k, str) or not k.strip():
+                raise LedgerValidationError("score key must be a non-empty string")
+            try:
+                fv = float(v)
+            except (TypeError, ValueError) as exc:
+                raise LedgerValidationError(f"score for {k!r} must be numeric") from exc
+            if fv < 0.0 or fv > 10.0:
+                raise LedgerValidationError(f"score for {k!r} out of range 0..10: {fv}")
+            scores[k.strip()] = round(fv, 2)
+        min_score = round(min(scores.values()), 2)
+        mean_score = round(sum(scores.values()) / len(scores), 2)
+
+        try:
+            p0_count = int(raw.get("p0_count", 0))
+        except (TypeError, ValueError) as exc:
+            raise LedgerValidationError("p0_count must be an integer") from exc
+        if p0_count < 0:
+            raise LedgerValidationError("p0_count must be >= 0")
+
+        verdict = _require_str(raw, "verdict", 32)
+        if verdict not in QA_VERDICTS:
+            raise LedgerValidationError(f"invalid qa verdict {verdict!r}; expected {', '.join(QA_VERDICTS)}")
+
+        try:
+            turns_count = int(raw.get("turns_count", 0))
+        except (TypeError, ValueError) as exc:
+            raise LedgerValidationError("turns_count must be an integer") from exc
+        if turns_count < 0:
+            raise LedgerValidationError("turns_count must be >= 0")
+
+        human_guard_passed = bool(raw.get("human_guard_passed", False))
+        session_url = _optional_str(raw, "session_url", 300)
+        top_blockers = _string_list(raw, "top_blockers", max_items=5, max_len=200)
+
+        cost_usd: float | None = None
+        if raw.get("cost_usd") is not None:
+            try:
+                cost_usd = round(float(raw["cost_usd"]), 4)
+            except (TypeError, ValueError) as exc:
+                raise LedgerValidationError("cost_usd must be numeric") from exc
+            if cost_usd < 0.0:
+                raise LedgerValidationError("cost_usd must be >= 0")
+
+        latency_s: float | None = None
+        if raw.get("latency_s") is not None:
+            try:
+                latency_s = round(float(raw["latency_s"]), 2)
+            except (TypeError, ValueError) as exc:
+                raise LedgerValidationError("latency_s must be numeric") from exc
+            if latency_s < 0.0:
+                raise LedgerValidationError("latency_s must be >= 0")
+
+        replicates: int | None = None
+        if raw.get("replicates") is not None:
+            try:
+                replicates = int(raw["replicates"])
+            except (TypeError, ValueError) as exc:
+                raise LedgerValidationError("replicates must be an integer") from exc
+            if replicates < 1:
+                raise LedgerValidationError("replicates must be >= 1")
+
+        held_out_passed: bool | None = None
+        if raw.get("held_out_passed") is not None:
+            held_out_passed = bool(raw["held_out_passed"])
+
+        if verdict == "PASS_9OF10":
+            if min_score < 9.0:
+                raise LedgerValidationError(
+                    f"verdict PASS_9OF10 rejected: bottleneck min_score is {min_score} (< 9.0)"
+                )
+            if p0_count > 0:
+                raise LedgerValidationError(
+                    f"verdict PASS_9OF10 rejected: p0_count is {p0_count} (> 0)"
+                )
+            if held_out_passed is False:
+                raise LedgerValidationError(
+                    "verdict PASS_9OF10 rejected: held_out_passed is false"
+                )
+            if role == "e2e-human":
+                if turns_count < 3:
+                    raise LedgerValidationError(
+                        f"verdict PASS_9OF10 rejected: turns_count is {turns_count} (< 3 multi-turn floor)"
+                    )
+                if not human_guard_passed:
+                    raise LedgerValidationError(
+                        "verdict PASS_9OF10 rejected: human_guard_passed must be true"
+                    )
+                if not session_url or not session_url.startswith("https://"):
+                    raise LedgerValidationError(
+                        "verdict PASS_9OF10 rejected: live https:// session_url is required"
+                    )
+        if verdict == "CONTINUE_LOOP" and not top_blockers:
+            raise LedgerValidationError("verdict CONTINUE_LOOP requires at least one entry in top_blockers")
+
+        norm["role"] = role
+        norm["live_sha"] = live_sha
+        norm["scores"] = scores
+        norm["min_score"] = min_score
+        norm["mean_score"] = mean_score
+        norm["p0_count"] = p0_count
+        norm["verdict"] = verdict
+        norm["turns_count"] = turns_count
+        norm["human_guard_passed"] = human_guard_passed
+        norm["human_sample_id"] = _optional_str(raw, "human_sample_id", 96)
+        norm["session_url"] = session_url
+        norm["top_blockers"] = top_blockers
+        norm["evidence_path"] = _optional_str(raw, "evidence_path", 260)
+        if cost_usd is not None:
+            norm["cost_usd"] = cost_usd
+        if latency_s is not None:
+            norm["latency_s"] = latency_s
+        if replicates is not None:
+            norm["replicates"] = replicates
+        if held_out_passed is not None:
+            norm["held_out_passed"] = held_out_passed
+
+    elif kind == "decision":
+        status = _optional_str(raw, "status", 24) or "open"
+        if status not in DECISION_STATUSES:
+            raise LedgerValidationError(
+                f"invalid decision status {status!r}; expected {', '.join(DECISION_STATUSES)}"
+            )
+        category = _require_str(raw, "category", 32)
+        if category not in DECISION_CATEGORIES:
+            raise LedgerValidationError(
+                f"invalid decision category {category!r}; only human-gate categories allowed: "
+                + ", ".join(DECISION_CATEGORIES)
+            )
+        norm["status"] = status
+        norm["category"] = category
+        norm["question"] = _require_str(raw, "question", 220)
+        norm["options"] = _string_list(raw, "options", max_items=5, max_len=160)
+        norm["recommendation"] = _optional_str(raw, "recommendation", 220)
+        norm["cost_or_risk"] = _optional_str(raw, "cost_or_risk", 220)
+        norm["bound_sha"] = _optional_str(raw, "bound_sha", 64)
+        norm["decided_by"] = _optional_str(raw, "decided_by", 64)
+        norm["resolution"] = _optional_str(raw, "resolution", 240)
+        if status == "open":
+            if len(norm["options"]) < 2:
+                raise LedgerValidationError("open decision requires at least 2 concrete options")
+            if not norm["recommendation"]:
+                raise LedgerValidationError("open decision requires an explicit recommendation")
+        if status == "decided" and not norm["resolution"]:
+            raise LedgerValidationError("decided status requires a non-empty resolution")
+
+    elif kind == "handoff":
+        reason = _optional_str(raw, "reason", 32) or "context_reset"
+        if reason not in HANDOFF_REASONS:
+            raise LedgerValidationError(
+                f"invalid handoff reason {reason!r}; expected {', '.join(HANDOFF_REASONS)}"
+            )
+        norm["from_agent"] = _require_str(raw, "from_agent", 80)
+        norm["reason"] = reason
+        norm["head_sha"] = _require_str(raw, "head_sha", 64)
+        norm["active_task_ids"] = _string_list(raw, "active_task_ids", max_items=20, max_len=96)
+        norm["next_command"] = _require_str(raw, "next_command", 220)
+        norm["summary"] = _require_str(raw, "summary", 240)
+
+    norm["event_id"] = _optional_str(raw, "event_id", 64) or _compute_event_id(norm)
+    return norm
+
+
+def _drop_dir(ledger_path: Path) -> Path:
+    return ledger_path.parent / f"{ledger_path.name}.d"
+
+
+def _lock_path(ledger_path: Path) -> Path:
+    return ledger_path.parent / f"{ledger_path.name}.lock"
+
+
+def append_record(ledger_path: Path, rec: dict[str, Any], drop: bool = False) -> Path:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if drop:
+        ddir = _drop_dir(ledger_path)
+        ddir.mkdir(parents=True, exist_ok=True)
+        safe_ts = re.sub(r"[^0-9]", "", rec["ts"])
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", rec["id"])
+        final = ddir / f"{safe_ts}-{rec['kind']}-{safe_id}-{rec['event_id'][:8]}.json"
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(ddir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, final)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        return final
+
+    lpath = _lock_path(ledger_path)
+    with open(lpath, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(ledger_path, "a", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    return ledger_path
+
+
+def load_events(ledger_path: Path, strict: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
+    raw_items: list[tuple[str, int, dict[str, Any]]] = []
+    errors: list[str] = []
+    seq = 0
+
+    if ledger_path.is_file():
+        with open(ledger_path, encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                    norm = validate_and_normalize_record(obj)
+                    raw_items.append((norm["ts"], seq, norm))
+                    seq += 1
+                except Exception as exc:
+                    msg = f"{ledger_path}:{lineno}: {exc}"
+                    if strict:
+                        raise LedgerValidationError(msg) from exc
+                    errors.append(msg)
+
+    ddir = _drop_dir(ledger_path)
+    if ddir.is_dir():
+        for p in sorted(ddir.glob("*.json")):
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                norm = validate_and_normalize_record(obj)
+                raw_items.append((norm["ts"], seq, norm))
+                seq += 1
+            except Exception as exc:
+                msg = f"{p}: {exc}"
+                if strict:
+                    raise LedgerValidationError(msg) from exc
+                errors.append(msg)
+
+    raw_items.sort(key=lambda item: (item[0], item[1]))
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for _, _, ev in raw_items:
+        eid = ev["event_id"]
+        if eid in seen:
+            continue
+        seen.add(eid)
+        deduped.append(ev)
+    return deduped, errors
+
+
+def compact_ledger(ledger_path: Path) -> dict[str, Any]:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    lpath = _lock_path(ledger_path)
+    with open(lpath, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            events, errors = load_events(ledger_path, strict=True)
+            ddir = _drop_dir(ledger_path)
+            drop_files = sorted(ddir.glob("*.json")) if ddir.is_dir() else []
+            fd, tmp_name = tempfile.mkstemp(prefix=".compact-", dir=str(ledger_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    for ev in events:
+                        fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, ledger_path)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+            for df in drop_files:
+                df.unlink(missing_ok=True)
+            return {
+                "ledger_path": str(ledger_path),
+                "total_events": len(events),
+                "folded_drop_files": len(drop_files),
+                "errors": errors,
+            }
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def project_state(events: list[dict[str, Any]], campaign: str, ledger_path: Path) -> dict[str, Any]:
+    latest_probe: dict[str, Any] | None = None
+    probes_by_repo: dict[str, dict[str, Any]] = {}
+    tasks: dict[str, dict[str, Any]] = {}
+    qa_runs: list[dict[str, Any]] = []
+    decisions: dict[str, dict[str, Any]] = {}
+    latest_handoff: dict[str, Any] | None = None
+
+    for ev in events:
+        kind = ev["kind"]
+        if kind == "probe":
+            latest_probe = ev
+            probes_by_repo[ev["repo"]] = ev
+        elif kind == "task":
+            tasks[ev["id"]] = dict(ev)
+        elif kind == "qa":
+            qa_runs.append(dict(ev))
+        elif kind == "decision":
+            prev = decisions.get(ev["id"])
+            if prev:
+                merged = dict(prev)
+                merged.update({k: v for k, v in ev.items() if v is not None and v != []})
+                decisions[ev["id"]] = merged
+            else:
+                decisions[ev["id"]] = dict(ev)
+        elif kind == "handoff":
+            latest_handoff = dict(ev)
+
+    ref_main_sha = latest_probe.get("origin_main_sha") or latest_probe.get("head_sha") if latest_probe else None
+    ref_live_sha = latest_probe.get("live_sha") if latest_probe else None
+
+    task_list: list[dict[str, Any]] = []
+    for t in sorted(tasks.values(), key=lambda x: (x["ts"], x["id"]), reverse=True):
+        t_copy = dict(t)
+        t_copy["stale"] = bool(
+            ref_main_sha
+            and t.get("head_sha")
+            and t["status"] in ("open", "in_progress", "pr_open", "verified")
+            and not _sha_match(t["head_sha"], ref_main_sha)
+        )
+        task_list.append(t_copy)
+
+    latest_qa = dict(qa_runs[-1]) if qa_runs else None
+    qa_stale = False
+    if latest_qa and ref_live_sha:
+        qa_stale = not _sha_match(latest_qa.get("live_sha"), ref_live_sha)
+        latest_qa["stale"] = qa_stale
+    elif latest_qa:
+        latest_qa["stale"] = False
+
+    open_decisions = [d for d in sorted(decisions.values(), key=lambda x: x["ts"]) if d["status"] == "open"]
+    resolved_decisions = [d for d in sorted(decisions.values(), key=lambda x: x["ts"], reverse=True) if d["status"] != "open"]
+
+    active_tasks = [t for t in task_list if t["status"] in ACTIVE_TASK_STATUSES]
+    if open_decisions:
+        bottleneck = "waiting_on_human"
+        bottleneck_reason = (
+            f"{len(open_decisions)} open human decision(s); extra worker capacity will not unblock until Liz decides"
+        )
+    elif (latest_qa and (qa_stale or latest_qa["verdict"] == "CONTINUE_LOOP")) or active_tasks:
+        bottleneck = "waiting_on_workers"
+        bottleneck_reason = "0 open human decisions; workers can execute autonomously"
+    else:
+        bottleneck = "idle"
+        bottleneck_reason = "No open decisions, stale QA, or active tasks"
+
+    next_action = "Run env-truth-probe --json and pick next scoped task"
+    if open_decisions:
+        d0 = open_decisions[0]
+        next_action = f"Await Liz decision {d0['id']} ({d0['category']}): {d0['question']}"
+    elif latest_qa and qa_stale:
+        next_action = f"Run cold-start e2e-human QA against live SHA {_short_sha(ref_live_sha)}"
+    elif latest_qa and latest_qa["verdict"] == "CONTINUE_LOOP" and latest_qa.get("top_blockers"):
+        next_action = f"Fix top QA blocker: {latest_qa['top_blockers'][0]}"
+    elif active_tasks:
+        with_next = [t for t in active_tasks if t.get("next_action")]
+        if with_next:
+            next_action = f"[{with_next[0]['id']}] {with_next[0]['next_action']}"
+        else:
+            next_action = f"Continue task {active_tasks[0]['id']} ({active_tasks[0]['status']})"
+    elif latest_handoff:
+        next_action = latest_handoff["next_command"]
+
+    return {
+        "schema": SCHEMA_VERSION,
+        "campaign": campaign,
+        "ledger_path": str(ledger_path),
+        "event_count": len(events),
+        "updated_at": events[-1]["ts"] if events else None,
+        "latest_probe": latest_probe,
+        "probes_by_repo": probes_by_repo,
+        "latest_qa": latest_qa,
+        "qa_history_count": len(qa_runs),
+        "open_decisions": open_decisions,
+        "resolved_decisions": resolved_decisions[:10],
+        "tasks": task_list,
+        "active_task_count": len(active_tasks),
+        "latest_handoff": latest_handoff,
+        "bottleneck": bottleneck,
+        "bottleneck_reason": bottleneck_reason,
+        "next_action": next_action,
+    }
+
+
+def build_workspace_patch(state: dict[str, Any]) -> dict[str, Any]:
+    probe = state["latest_probe"] or {}
+    qa = state["latest_qa"] or {}
+    active = [
+        {"id": t["id"], "status": t["status"], "pr": t.get("pr"), "bucket": t["evidence_bucket"]}
+        for t in state["tasks"]
+        if t["status"] in ACTIVE_TASK_STATUSES
+    ][:6]
+    return {
+        "paseo_ledger": {
+            "schema": SCHEMA_VERSION,
+            "campaign": state["campaign"],
+            "ledger_path": state["ledger_path"],
+            "updated_at": state["updated_at"],
+            "head_sha": probe.get("head_sha"),
+            "origin_main_sha": probe.get("origin_main_sha"),
+            "live_sha": probe.get("live_sha"),
+            "drift": bool(probe.get("drift", False)),
+            "qa_verdict": qa.get("verdict"),
+            "qa_min_score": qa.get("min_score"),
+            "qa_p0_count": qa.get("p0_count"),
+            "qa_stale": bool(qa.get("stale", False)),
+            "qa_session_url": qa.get("session_url"),
+            "top_blockers": qa.get("top_blockers", [])[:2],
+            "open_decisions": [
+                {"id": d["id"], "category": d["category"], "question": d["question"]}
+                for d in state["open_decisions"]
+            ],
+            "active_tasks": active,
+            "bottleneck": state["bottleneck"],
+            "next_action": state["next_action"],
+        }
+    }
+
+
+def render_markdown(state: dict[str, Any]) -> str:
+    lines: list[str] = []
+    probe = state["latest_probe"]
+    lines.append(f"# Campaign ledger ({state['campaign']})")
+    lines.append("")
+    if probe:
+        drift_tag = "DRIFT" if probe.get("drift") else "SYNCED"
+        lines.append(
+            f"World truth ({probe['ts']}): repo `{probe['repo']}`, "
+            f"head `{_short_sha(probe.get('head_sha'))}`, "
+            f"origin/main `{_short_sha(probe.get('origin_main_sha'))}`, "
+            f"live `{_short_sha(probe.get('live_sha'))}` [{drift_tag}]."
+        )
+        if probe.get("warnings"):
+            lines.append("Probe warnings: " + "; ".join(probe["warnings"]))
+    else:
+        lines.append("World truth: no probe recorded yet. Run `env-truth-probe --json` at Turn 1.")
+    lines.append(f"Fleet bottleneck: `{state['bottleneck']}` ({state['bottleneck_reason']}).")
+    lines.append("")
+
+    lines.append("## Needs Liz")
+    if not state["open_decisions"]:
+        lines.append("None. Agents continue autonomous execution on reversible work.")
+    else:
+        for d in state["open_decisions"]:
+            opts = " | ".join(d["options"])
+            lines.append(
+                f"- `{d['id']}` [{d['category']}] {d['question']} "
+                f"Options: {opts}. Recommendation: {d['recommendation']}."
+            )
+    lines.append("")
+
+    lines.append("## Latest QA gate")
+    qa = state["latest_qa"]
+    if not qa:
+        lines.append("No QA run recorded yet.")
+    else:
+        stale_tag = " [STALE]" if qa.get("stale") else ""
+        guard_tag = "PASS" if qa.get("human_guard_passed") else "FAIL"
+        extras: list[str] = []
+        if qa.get("replicates") is not None:
+            extras.append(f"replicates `{qa['replicates']}`")
+        if qa.get("held_out_passed") is not None:
+            extras.append(f"held_out `{'PASS' if qa['held_out_passed'] else 'FAIL'}`")
+        if qa.get("cost_usd") is not None:
+            extras.append(f"cost `${qa['cost_usd']:.4f}`")
+        if qa.get("latency_s") is not None:
+            extras.append(f"latency `{qa['latency_s']}s`")
+        extra_str = (", " + ", ".join(extras)) if extras else ""
+        lines.append(
+            f"- Verdict `{qa['verdict']}`{stale_tag} on live `{_short_sha(qa['live_sha'])}` "
+            f"({qa['role']}, min `{qa['min_score']}/10`, mean `{qa['mean_score']}/10`, "
+            f"P0 `{qa['p0_count']}`, turns `{qa['turns_count']}`, human_guard `{guard_tag}`{extra_str})."
+        )
+        if qa.get("session_url"):
+            lines.append(f"- Live session: {qa['session_url']}")
+        score_parts = ", ".join(f"{k}={v}" for k, v in qa["scores"].items())
+        lines.append(f"- Scores: {score_parts}")
+        if qa.get("top_blockers"):
+            lines.append("- Top blockers: " + "; ".join(qa["top_blockers"]))
+    lines.append("")
+
+    lines.append("## Tasks by evidence bucket")
+    if not state["tasks"]:
+        lines.append("No tasks recorded yet.")
+    else:
+        lines.append("| ID | Status | Bucket | SHA | PR | Summary |")
+        lines.append("|---|---|---|---|---|---|")
+        for t in state["tasks"][:15]:
+            stale_mark = " [STALE]" if t.get("stale") else ""
+            pr_str = t.get("pr") or "-"
+            lines.append(
+                f"| `{t['id']}` | `{t['status']}`{stale_mark} | `{t['evidence_bucket']}` | "
+                f"`{_short_sha(t.get('head_sha'))}` | {pr_str} | {t['summary']} |"
+            )
+    lines.append("")
+
+    lines.append("## Cold-start next action")
+    lines.append(state["next_action"])
+    if state["latest_handoff"]:
+        h = state["latest_handoff"]
+        lines.append(
+            f"Last handoff ({h['ts']}, `{h['from_agent']}`, `{h['reason']}`): {h['summary']}"
+        )
+    return "\n".join(lines)
+
+
+def render_text(state: dict[str, Any]) -> str:
+    probe = state["latest_probe"]
+    qa = state["latest_qa"]
+    parts = [f"CAMPAIGN {state['campaign']} events={state['event_count']}"]
+    if probe:
+        parts.append(
+            f"PROBE head={_short_sha(probe.get('head_sha'))} "
+            f"origin={_short_sha(probe.get('origin_main_sha'))} "
+            f"live={_short_sha(probe.get('live_sha'))} drift={probe.get('drift')}"
+        )
+    parts.append(f"NEEDS_LIZ {len(state['open_decisions'])}")
+    for d in state["open_decisions"]:
+        parts.append(f"  DECISION {d['id']} [{d['category']}] {d['question']} -> rec: {d['recommendation']}")
+    if qa:
+        parts.append(
+            f"QA {qa['verdict']} min={qa['min_score']} p0={qa['p0_count']} "
+            f"live={_short_sha(qa['live_sha'])} stale={qa.get('stale', False)}"
+        )
+    parts.append(f"TASKS total={len(state['tasks'])} active={state['active_task_count']}")
+    for t in state["tasks"][:10]:
+        parts.append(
+            f"  TASK {t['id']} status={t['status']} bucket={t['evidence_bucket']} "
+            f"sha={_short_sha(t.get('head_sha'))} stale={t.get('stale', False)} | {t['summary']}"
+        )
+    parts.append(f"BOTTLENECK {state['bottleneck']} ({state['bottleneck_reason']})")
+    parts.append(f"NEXT {state['next_action']}")
+    return "\n".join(parts)
+
+
+def _parse_scores(raw_scores: str) -> dict[str, float]:
+    s = raw_scores.strip()
+    if s.startswith("{"):
+        return json.loads(s)
+    out: dict[str, float] = {}
+    for pair in s.split(","):
+        if "=" not in pair:
+            raise LedgerValidationError(f"invalid score entry {pair!r}; use key=value or JSON")
+        k, v = pair.split("=", 1)
+        out[k.strip()] = float(v.strip())
+    return out
+
+
+def _probe_json_to_record(probe_data: dict[str, Any], rec_id: str | None) -> dict[str, Any]:
+    git = probe_data.get("git") or {}
+    prod = probe_data.get("production") or probe_data.get("prod") or {}
+    repo = probe_data.get("repo") or git.get("root") or git.get("repo_root") or "unknown"
+    head_sha = git.get("head_sha") or probe_data.get("head_sha") or "unknown"
+    origin_main = git.get("origin_main_sha") or probe_data.get("origin_main_sha")
+    live_sha = prod.get("live_release") or prod.get("release_sha") or probe_data.get("live_sha")
+    drift = prod.get("drift_from_origin_main")
+    if drift is None and "drift_vs_origin_main" in prod:
+        drift = prod.get("drift_vs_origin_main") not in (None, "synced", False)
+    if drift is None:
+        drift = probe_data.get("drift")
+    warnings = list(probe_data.get("warnings") or [])
+    return {
+        "schema": SCHEMA_VERSION,
+        "kind": "probe",
+        "id": rec_id or f"probe-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+        "ts": probe_data.get("probed_at") or _utc_now(),
+        "repo": str(repo),
+        "branch": git.get("branch"),
+        "head_sha": str(head_sha),
+        "origin_main_sha": origin_main,
+        "live_sha": live_sha,
+        "drift": drift,
+        "warnings": warnings,
+    }
+
+
+def _cmd_record(args: argparse.Namespace, ledger_path: Path) -> int:
+    if args.json_stdin:
+        raw = json.loads(sys.stdin.read())
+        if args.kind and "kind" not in raw:
+            raw["kind"] = args.kind
+    elif args.kind == "probe" and args.from_probe_stdin:
+        probe_data = json.loads(sys.stdin.read())
+        raw = _probe_json_to_record(probe_data, args.id)
+    else:
+        raw = {"schema": SCHEMA_VERSION, "kind": args.kind, "id": args.id, "ts": args.ts or _utc_now()}
+        if args.kind == "probe":
+            raw.update({
+                "repo": args.repo,
+                "branch": args.branch,
+                "head_sha": args.head_sha,
+                "origin_main_sha": args.origin_main_sha,
+                "live_sha": args.live_sha,
+                "drift": args.drift,
+                "warnings": args.warning or [],
+            })
+        elif args.kind == "task":
+            raw.update({
+                "status": args.status,
+                "evidence_bucket": args.bucket,
+                "summary": args.summary,
+                "repo": args.repo,
+                "branch": args.branch,
+                "pr": args.pr,
+                "head_sha": args.head_sha,
+                "owner": args.owner,
+                "checks": args.check or [],
+                "next_action": args.next_action,
+            })
+        elif args.kind == "qa":
+            if args.session_url and re.search(r"/studio-v\d+(?:[/?#]|$)", args.session_url, re.IGNORECASE):
+                raise LedgerValidationError(
+                    f"session_url exposes internal versioned route ({args.session_url!r}); use plain /app/studio"
+                )
+            guard_data: dict[str, Any] = {}
+            if args.guard_json:
+                guard_data = json.loads(Path(args.guard_json).expanduser().read_text(encoding="utf-8"))
+                if guard_data.get("schema_version") != "e2e.human.guard/v1":
+                    raise LedgerValidationError("guard-json file is not e2e.human.guard/v1 output")
+            raw.update({
+                "role": args.role,
+                "live_sha": args.live_sha or guard_data.get("live_sha"),
+                "scores": _parse_scores(args.scores) if args.scores else {},
+                "p0_count": args.p0,
+                "verdict": args.verdict,
+                "turns_count": int(guard_data.get("turns_count", 0)) if args.guard_json else args.turns,
+                "human_guard_passed": bool(guard_data.get("passed", False)) if args.guard_json else bool(args.human_guard_passed),
+                "human_sample_id": args.human_sample_id or guard_data.get("human_sample_id"),
+                "session_url": args.session_url,
+                "top_blockers": args.blocker or [],
+                "evidence_path": args.evidence_path,
+                "cost_usd": args.cost_usd,
+                "latency_s": args.latency_s,
+                "replicates": args.replicates,
+                "held_out_passed": args.held_out_passed,
+            })
+        elif args.kind == "decision":
+            raw.update({
+                "status": args.decision_status,
+                "category": args.category,
+                "question": args.question,
+                "options": args.option or [],
+                "recommendation": args.recommendation,
+                "cost_or_risk": args.cost_or_risk,
+                "bound_sha": args.bound_sha,
+                "decided_by": args.decided_by,
+                "resolution": args.resolution,
+            })
+        elif args.kind == "handoff":
+            raw.update({
+                "from_agent": args.from_agent,
+                "reason": args.reason,
+                "head_sha": args.head_sha,
+                "active_task_ids": args.active_task or [],
+                "next_command": args.next_command,
+                "summary": args.summary,
+            })
+
+    rec = validate_and_normalize_record(raw)
+    written = append_record(ledger_path, rec, drop=args.drop)
+    print(json.dumps({"ok": True, "written": str(written), "record": rec}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_resolve_decision(args: argparse.Namespace, ledger_path: Path) -> int:
+    events, _ = load_events(ledger_path, strict=False)
+    prior = None
+    for ev in events:
+        if ev["kind"] == "decision" and ev["id"] == args.id:
+            prior = ev
+    if not prior:
+        raise LedgerValidationError(f"decision id not found: {args.id}")
+    raw = {
+        "schema": SCHEMA_VERSION,
+        "kind": "decision",
+        "id": args.id,
+        "ts": _utc_now(),
+        "status": args.status,
+        "category": prior["category"],
+        "question": prior["question"],
+        "options": prior.get("options", []),
+        "recommendation": prior.get("recommendation"),
+        "cost_or_risk": prior.get("cost_or_risk"),
+        "bound_sha": args.bound_sha or prior.get("bound_sha"),
+        "decided_by": args.by,
+        "resolution": args.resolution,
+    }
+    rec = validate_and_normalize_record(raw)
+    written = append_record(ledger_path, rec, drop=args.drop)
+    print(json.dumps({"ok": True, "written": str(written), "record": rec}, ensure_ascii=False))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="paseo-ledger",
+        description="Typed append-only run ledger and deterministic status renderer for Paseo campaigns.",
+    )
+    p.add_argument("--campaign", default="default", help="Campaign slug (default: default)")
+    p.add_argument("--ledger", help="Explicit JSONL ledger file path (overrides --campaign)")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_rec = sub.add_parser("record", help="Validate and append a typed ledger event")
+    sp_rec.add_argument("kind", choices=EVENT_KINDS, help="Event kind")
+    sp_rec.add_argument("--id", help="Stable entity id (e.g. pr-124, qa-r1, dec-billing)")
+    sp_rec.add_argument("--ts", help="ISO8601 UTC timestamp (default: now)")
+    sp_rec.add_argument("--drop", action="store_true", help="Write lockless atomic drop-file into <ledger>.d/")
+    sp_rec.add_argument("--json-stdin", action="store_true", help="Read full JSON record from stdin")
+    sp_rec.add_argument("--from-probe-stdin", action="store_true", help="For kind=probe: convert env-truth-probe JSON from stdin")
+    # Shared / probe / task fields
+    sp_rec.add_argument("--repo")
+    sp_rec.add_argument("--branch")
+    sp_rec.add_argument("--head-sha")
+    sp_rec.add_argument("--origin-main-sha")
+    sp_rec.add_argument("--live-sha")
+    sp_rec.add_argument("--drift", action="store_true", default=None)
+    sp_rec.add_argument("--warning", action="append")
+    sp_rec.add_argument("--status", choices=TASK_STATUSES)
+    sp_rec.add_argument("--bucket", choices=EVIDENCE_BUCKETS, default="unverified")
+    sp_rec.add_argument("--summary")
+    sp_rec.add_argument("--pr")
+    sp_rec.add_argument("--owner")
+    sp_rec.add_argument("--check", action="append")
+    sp_rec.add_argument("--next-action")
+    # QA fields
+    sp_rec.add_argument("--role", default="e2e-human")
+    sp_rec.add_argument("--scores", help="JSON object or comma-separated k=v scores (0..10)")
+    sp_rec.add_argument("--p0", type=int, default=0)
+    sp_rec.add_argument("--verdict", choices=QA_VERDICTS)
+    sp_rec.add_argument("--turns", type=int, default=0)
+    sp_rec.add_argument("--human-guard-passed", action="store_true")
+    sp_rec.add_argument("--guard-json", help="Path to JSON output from `e2e-human-guard validate`")
+    sp_rec.add_argument("--human-sample-id")
+    sp_rec.add_argument("--session-url")
+    sp_rec.add_argument("--blocker", action="append")
+    sp_rec.add_argument("--evidence-path")
+    sp_rec.add_argument("--cost-usd", type=float, help="Measured run cost in USD")
+    sp_rec.add_argument("--latency-s", type=float, help="Measured wall-clock latency in seconds")
+    sp_rec.add_argument("--replicates", type=int, help="Number of fresh replicates executed")
+    sp_rec.add_argument("--held-out-passed", dest="held_out_passed", action="store_true", default=None, help="Locked held-out cases passed")
+    sp_rec.add_argument("--held-out-failed", dest="held_out_passed", action="store_false", help="Locked held-out cases failed (blocks PASS_9OF10)")
+    # Decision fields
+    sp_rec.add_argument("--decision-status", choices=DECISION_STATUSES, default="open")
+    sp_rec.add_argument("--category", choices=DECISION_CATEGORIES)
+    sp_rec.add_argument("--question")
+    sp_rec.add_argument("--option", action="append")
+    sp_rec.add_argument("--recommendation")
+    sp_rec.add_argument("--cost-or-risk")
+    sp_rec.add_argument("--bound-sha")
+    sp_rec.add_argument("--decided-by")
+    sp_rec.add_argument("--resolution")
+    # Handoff fields
+    sp_rec.add_argument("--from-agent")
+    sp_rec.add_argument("--reason", choices=HANDOFF_REASONS, default="context_reset")
+    sp_rec.add_argument("--active-task", action="append")
+    sp_rec.add_argument("--next-command")
+
+    sp_res = sub.add_parser("resolve-decision", help="Record resolution for an open human decision")
+    sp_res.add_argument("id", help="Decision ID to resolve")
+    sp_res.add_argument("--resolution", required=True, help="Recorded decision outcome")
+    sp_res.add_argument("--by", default="liz", help="Approving human (default: liz)")
+    sp_res.add_argument("--status", choices=("decided", "superseded"), default="decided")
+    sp_res.add_argument("--bound-sha", help="Commit or release SHA this decision binds to")
+    sp_res.add_argument("--drop", action="store_true")
+
+    sp_st = sub.add_parser("status", help="Render deterministic dashboard or typed JSON state")
+    sp_st.add_argument("--format", choices=("md", "text", "json"), default="md")
+
+    sub.add_parser("workspace-patch", help="Emit JSON patch ready for Paseo update_workspace(metadata=...)")
+    sub.add_parser("validate", help="Validate all ledger lines and drop-files against invariants")
+    sub.add_parser("compact", help="Atomically fold <ledger>.d/*.json drop-files into main JSONL")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    ledger_path = _resolve_ledger_path(args.campaign, args.ledger)
+
+    try:
+        if args.cmd == "record":
+            return _cmd_record(args, ledger_path)
+        if args.cmd == "resolve-decision":
+            return _cmd_resolve_decision(args, ledger_path)
+        if args.cmd == "status":
+            events, errors = load_events(ledger_path, strict=False)
+            state = project_state(events, args.campaign, ledger_path)
+            if errors:
+                state["parse_errors"] = errors
+            if args.format == "json":
+                print(json.dumps(state, ensure_ascii=False, indent=2))
+            elif args.format == "text":
+                print(render_text(state))
+            else:
+                print(render_markdown(state))
+            return 0 if not errors else 1
+        if args.cmd == "workspace-patch":
+            events, errors = load_events(ledger_path, strict=False)
+            state = project_state(events, args.campaign, ledger_path)
+            print(json.dumps(build_workspace_patch(state), ensure_ascii=False, indent=2))
+            return 0 if not errors else 1
+        if args.cmd == "validate":
+            events, errors = load_events(ledger_path, strict=False)
+            out = {"valid": len(errors) == 0, "event_count": len(events), "errors": errors}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0 if not errors else 1
+        if args.cmd == "compact":
+            res = compact_ledger(ledger_path)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+    except LedgerValidationError as exc:
+        print(f"paseo-ledger validation error: {exc}", file=sys.stderr)
+        return 2
+    except json.JSONDecodeError as exc:
+        print(f"paseo-ledger JSON error: {exc}", file=sys.stderr)
+        return 2
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

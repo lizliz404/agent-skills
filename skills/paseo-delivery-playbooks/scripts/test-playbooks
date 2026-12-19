@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Self-test suite for paseo-delivery-playbooks scripts (stdlib unittest, zero external deps)."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+LEDGER_BIN = str(SCRIPTS_DIR / "paseo-ledger")
+PROBE_BIN = str(SCRIPTS_DIR / "env-truth-probe")
+GUARD_BIN = str(SCRIPTS_DIR / "e2e-human-guard")
+SECRET_ENV_BIN = str(SCRIPTS_DIR / "npd-e2e-secret-env")
+
+
+def run_cmd(cmd: list[str], stdin_text: str | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=20, env=merged_env)
+
+
+class TestPaseoLedger(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ledger = str(Path(self.tmp.name) / "npd.jsonl")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_full_lifecycle_staleness_drop_compact_and_workspace_patch(self) -> None:
+        # 1. Pipe a synthetic env.truth/v1 probe JSON into paseo-ledger
+        probe_payload = {
+            "schema_version": "env.truth/v1",
+            "probed_at": "2026-12-04T10:00:00Z",
+            "repo": "shelf-radar-core",
+            "git": {"branch": "main", "head_sha": "aaaa11112222", "origin_main_sha": "aaaa11112222"},
+            "production": {"live_release": "aaaa11112222", "drift_from_origin_main": False},
+            "warnings": [],
+        }
+        r = run_cmd(
+            [LEDGER_BIN, "--ledger", self.ledger, "record", "probe", "--from-probe-stdin"],
+            stdin_text=json.dumps(probe_payload),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # 2. Reject verified task with unverified bucket
+        r_bad_task = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "task",
+            "--id", "pr-101", "--status", "verified", "--bucket", "unverified",
+            "--summary", "Claimed done with no proof",
+        ])
+        self.assertEqual(r_bad_task.returncode, 2)
+
+        # 3. Record valid task via lockless --drop
+        r_task = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "task", "--drop",
+            "--id", "pr-101", "--status", "pr_open", "--bucket", "local_only",
+            "--repo", "shelf-radar-core", "--head-sha", "aaaa11112222",
+            "--pr", "https://github.com/hanzili/shelf-radar-core/pull/101",
+            "--summary", "Fix PDF page order mismatch",
+            "--next-action", "Merge PR #101 after CI green",
+        ])
+        self.assertEqual(r_task.returncode, 0, r_task.stderr)
+
+        # 4. Reject forged PASS_9OF10 when bottleneck min < 9.0
+        r_bad_qa = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "qa",
+            "--id", "qa-r1", "--live-sha", "aaaa11112222",
+            "--scores", "first_screen=9.5,search=9.2,chat=9.1,visual=8.4,export=9.3,stability=9.4",
+            "--p0", "0", "--verdict", "PASS_9OF10", "--turns", "4",
+            "--human-guard-passed", "--session-url", "https://radar.hanzilla.co/app/studio?session=abc",
+        ])
+        self.assertEqual(r_bad_qa.returncode, 2)
+        self.assertIn("min_score is 8.4", r_bad_qa.stderr)
+
+        # 5. Reject forged PASS_9OF10 when human_guard_passed is missing
+        r_bad_qa2 = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "qa",
+            "--id", "qa-r1b", "--live-sha", "aaaa11112222",
+            "--scores", "first_screen=9.5,search=9.2,chat=9.1,visual=9.0,export=9.3,stability=9.4",
+            "--p0", "0", "--verdict", "PASS_9OF10", "--turns", "4",
+            "--session-url", "https://radar.hanzilla.co/app/studio?session=abc",
+        ])
+        self.assertEqual(r_bad_qa2.returncode, 2)
+        self.assertIn("human_guard_passed", r_bad_qa2.stderr)
+
+        # 6. Record valid CONTINUE_LOOP QA via --drop
+        r_qa = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "qa", "--drop",
+            "--id", "qa-r1", "--live-sha", "aaaa11112222",
+            "--scores", "first_screen=9.2,search=9.1,chat=9.0,visual=8.4,export=9.1,stability=9.3",
+            "--p0", "0", "--verdict", "CONTINUE_LOOP", "--turns", "4",
+            "--human-guard-passed", "--human-sample-id", "d39d49e0afdf",
+            "--session-url", "https://radar.hanzilla.co/app/studio?session=abc123",
+            "--blocker", "Cover image aspect ratio clips on A4 portrait",
+        ])
+        self.assertEqual(r_qa.returncode, 0, r_qa.stderr)
+
+        # 7. Reject decision with non-human category
+        r_bad_dec = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "decision",
+            "--id", "dec-clean", "--category", "cleanup",
+            "--question", "Should I delete stale worktree?",
+            "--option", "Yes", "--option", "No", "--recommendation", "Yes",
+        ])
+        self.assertNotEqual(r_bad_dec.returncode, 0)
+
+        # 8. Record valid product_fork decision, then resolve it
+        r_dec = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "decision",
+            "--id", "dec-pricing-tier", "--category", "product_fork",
+            "--question", "Default export aspect ratio for EU buyer decks?",
+            "--option", "A4 portrait", "--option", "16:9 widescreen",
+            "--recommendation", "A4 portrait for print-ready buyer sheets",
+        ])
+        self.assertEqual(r_dec.returncode, 0, r_dec.stderr)
+
+        # 9. Verify status JSON merges main JSONL + .d drop files
+        r_st = run_cmd([LEDGER_BIN, "--campaign", "npd", "--ledger", self.ledger, "status", "--format", "json"])
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        st = json.loads(r_st.stdout)
+        self.assertEqual(len(st["open_decisions"]), 1)
+        self.assertEqual(st["latest_qa"]["min_score"], 8.4)
+        self.assertFalse(st["latest_qa"]["stale"])
+        self.assertEqual(len(st["tasks"]), 1)
+
+        # 10. Resolve decision and record newer live SHA -> verify QA turns STALE
+        r_res = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "resolve-decision", "dec-pricing-tier",
+            "--resolution", "Use A4 portrait as default", "--by", "liz",
+        ])
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+
+        probe_payload2 = {
+            "schema_version": "env.truth/v1",
+            "probed_at": "2026-12-04T11:00:00Z",
+            "repo": "shelf-radar-core",
+            "git": {"branch": "main", "head_sha": "bbbb99998888", "origin_main_sha": "bbbb99998888"},
+            "production": {"live_release": "bbbb99998888", "drift_from_origin_main": False},
+            "warnings": [],
+        }
+        r_p2 = run_cmd(
+            [LEDGER_BIN, "--ledger", self.ledger, "record", "probe", "--from-probe-stdin"],
+            stdin_text=json.dumps(probe_payload2),
+        )
+        self.assertEqual(r_p2.returncode, 0, r_p2.stderr)
+
+        r_md = run_cmd([LEDGER_BIN, "--campaign", "npd", "--ledger", self.ledger, "status", "--format", "md"])
+        self.assertEqual(r_md.returncode, 0, r_md.stderr)
+        self.assertIn("[STALE]", r_md.stdout)
+        self.assertIn("None. Agents continue autonomous execution", r_md.stdout)
+
+        # 11. Workspace metadata patch
+        r_wp = run_cmd([LEDGER_BIN, "--campaign", "npd", "--ledger", self.ledger, "workspace-patch"])
+        self.assertEqual(r_wp.returncode, 0, r_wp.stderr)
+        wp = json.loads(r_wp.stdout)
+        self.assertIn("paseo_ledger", wp)
+        self.assertTrue(wp["paseo_ledger"]["qa_stale"])
+        self.assertEqual(wp["paseo_ledger"]["live_sha"], "bbbb99998888")
+
+        # 12. Compact folds drop files idempotently and validate passes
+        r_cmp = run_cmd([LEDGER_BIN, "--ledger", self.ledger, "compact"])
+        self.assertEqual(r_cmp.returncode, 0, r_cmp.stderr)
+        cmp_res = json.loads(r_cmp.stdout)
+        self.assertEqual(cmp_res["folded_drop_files"], 2)
+
+        r_cmp2 = run_cmd([LEDGER_BIN, "--ledger", self.ledger, "compact"])
+        self.assertEqual(r_cmp2.returncode, 0, r_cmp2.stderr)
+        self.assertEqual(json.loads(r_cmp2.stdout)["folded_drop_files"], 0)
+
+        r_val = run_cmd([LEDGER_BIN, "--ledger", self.ledger, "validate"])
+        self.assertEqual(r_val.returncode, 0, r_val.stderr)
+        self.assertTrue(json.loads(r_val.stdout)["valid"])
+
+    def test_qa_eval_metrics_held_out_gate_and_bottleneck_diagnostic(self) -> None:
+        # 1. Held-out failure blocks PASS_9OF10 even when scores >= 9.0
+        r_fail_ho = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "qa",
+            "--id", "qa-ho-fail", "--live-sha", "cccc11112222",
+            "--scores", "first_screen=9.5,search=9.2,chat=9.1,visual=9.3,export=9.2,stability=9.4",
+            "--p0", "0", "--verdict", "PASS_9OF10", "--turns", "4",
+            "--human-guard-passed", "--session-url", "https://radar.hanzilla.co/app/studio?session=ho",
+            "--replicates", "3", "--held-out-failed", "--cost-usd", "0.42", "--latency-s", "38.5",
+        ])
+        self.assertEqual(r_fail_ho.returncode, 2)
+        self.assertIn("held_out_passed is false", r_fail_ho.stderr)
+
+        # 2. Negative cost is rejected
+        r_bad_cost = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "qa",
+            "--id", "qa-neg", "--live-sha", "cccc11112222",
+            "--scores", "search=7.0", "--p0", "0", "--verdict", "CONTINUE_LOOP",
+            "--blocker", "Search mismatch", "--cost-usd", "-0.1",
+        ])
+        self.assertEqual(r_bad_cost.returncode, 2)
+        self.assertIn("cost_usd", r_bad_cost.stderr)
+
+        # 3. Valid QA with cost, latency, replicates, held_out_passed renders cleanly
+        r_ok = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "qa",
+            "--id", "qa-ho-ok", "--live-sha", "cccc11112222",
+            "--scores", "first_screen=9.5,search=9.2,chat=9.1,visual=9.3,export=9.2,stability=9.4",
+            "--p0", "0", "--verdict", "PASS_9OF10", "--turns", "4",
+            "--human-guard-passed", "--session-url", "https://radar.hanzilla.co/app/studio?session=ho2",
+            "--replicates", "3", "--held-out-passed", "--cost-usd", "0.42", "--latency-s", "38.5",
+        ])
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        r_md = run_cmd([LEDGER_BIN, "--campaign", "eval-test", "--ledger", self.ledger, "status", "--format", "md"])
+        self.assertEqual(r_md.returncode, 0, r_md.stderr)
+        self.assertIn("replicates `3`", r_md.stdout)
+        self.assertIn("held_out `PASS`", r_md.stdout)
+        self.assertIn("cost `$0.4200`", r_md.stdout)
+        self.assertIn("latency `38.5s`", r_md.stdout)
+        self.assertIn("Fleet bottleneck: `idle`", r_md.stdout)
+
+        # 4. Bottleneck switches to waiting_on_human when an open decision exists, then waiting_on_workers after resolution
+        r_task = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "task",
+            "--id", "t-1", "--status", "in_progress", "--bucket", "local_only",
+            "--summary", "Fix search ranking",
+        ])
+        self.assertEqual(r_task.returncode, 0, r_task.stderr)
+        r_dec = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "record", "decision",
+            "--id", "dec-1", "--category", "product_fork",
+            "--question", "Choose search fallback?",
+            "--option", "Strict taxonomy", "--option", "Hybrid vector",
+            "--recommendation", "Strict taxonomy",
+        ])
+        self.assertEqual(r_dec.returncode, 0, r_dec.stderr)
+        st1 = json.loads(run_cmd([LEDGER_BIN, "--ledger", self.ledger, "status", "--format", "json"]).stdout)
+        self.assertEqual(st1["bottleneck"], "waiting_on_human")
+
+        r_res = run_cmd([
+            LEDGER_BIN, "--ledger", self.ledger, "resolve-decision", "dec-1",
+            "--resolution", "Strict taxonomy", "--by", "liz",
+        ])
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        st2 = json.loads(run_cmd([LEDGER_BIN, "--ledger", self.ledger, "status", "--format", "json"]).stdout)
+        self.assertEqual(st2["bottleneck"], "waiting_on_workers")
+
+
+class TestEnvTruthProbe(unittest.TestCase):
+    def test_builtin_probe_on_real_repo_and_delegation(self) -> None:
+        # Read-only probe against current workspace repo
+        target = Path("/home/liz/dev/shelf-radar-core")
+        if target.is_dir():
+            r = run_cmd([PROBE_BIN, "--repo", str(target), "--no-delegate", "--skip-network", "--json"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["schema_version"], "env.truth/v1")
+            self.assertTrue(data["git"]["is_git"])
+            self.assertTrue(bool(data["git"]["head_sha"]))
+
+        # Test delegation to repo ops/env_truth.py
+        with tempfile.TemporaryDirectory() as td:
+            ops = Path(td) / "ops"
+            ops.mkdir()
+            custom = ops / "env_truth.py"
+            custom.write_text(
+                'import json, sys\nprint(json.dumps({"schema_version": "env.truth/v1", "delegated": True, "argv": sys.argv[1:]}))\n',
+                encoding="utf-8",
+            )
+            r_del = run_cmd([PROBE_BIN, "--repo", td, "--json"])
+            self.assertEqual(r_del.returncode, 0, r_del.stderr)
+            out = json.loads(r_del.stdout)
+            self.assertTrue(out["delegated"])
+            self.assertIn("--json", out["argv"])
+
+
+class TestE2EHumanGuard(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "mirror.db"
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                is_onboarding INTEGER DEFAULT 0 NOT NULL
+            );
+            CREATE TABLE session_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+            """
+        )
+        sessions = [
+            ("human001", "德国Action陶瓷杯开发", 0),
+            ("human002", "玻璃水杯素胚花纹测试", 0),
+            ("synth001", "陶瓷杯测试 [AI-TEST r1]", 0),
+            ("demo001", "[演示] 餐厨样板", 0),
+            ("onb001", "新手引导", 1),
+            ("short001", "只问了一句", 0),
+        ]
+        con.executemany("INSERT INTO sessions VALUES (?, ?, ?)", sessions)
+        msgs = [
+            # human001: 4 real short turns
+            ("human001", 1, "user", json.dumps({"text": "看下德国 Action 的磨砂陶瓷马克杯，拉几款带图参考看看价位"})),
+            ("human001", 2, "assistant", json.dumps({"text": "好的"})),
+            ("human001", 3, "user", json.dumps({"text": "先别搜杂款，就按直身大口杯这个型出3个秋冬配色"})),
+            ("human001", 4, "user", json.dumps({"text": "第2张陶土棕不错，当第一页全屏封面切A4竖版，加一页英文报价表"})),
+            ("human001", 5, "user", json.dumps({"text": "把第2个SKU零售价调到9.99欧"})),
+            # human002: 3 real short turns
+            ("human002", 1, "user", json.dumps({"text": "我要做透明轻薄玻璃杯素胚，先出1张看杯型"})),
+            ("human002", 2, "user", json.dumps({"text": "图出来了么？"})),
+            ("human002", 3, "user", json.dumps({"text": "杯型对了，叠条纹配色出两版看看"})),
+            # synth001: excluded by [AI-TEST]
+            ("synth001", 1, "user", json.dumps({"text": "turn 1"})),
+            ("synth001", 2, "user", json.dumps({"text": "turn 2"})),
+            ("synth001", 3, "user", json.dumps({"text": "turn 3"})),
+            # demo001: excluded by [演示]
+            ("demo001", 1, "user", json.dumps({"text": "turn 1"})),
+            ("demo001", 2, "user", json.dumps({"text": "turn 2"})),
+            ("demo001", 3, "user", json.dumps({"text": "turn 3"})),
+            # onb001: excluded by is_onboarding=1
+            ("onb001", 1, "user", json.dumps({"text": "turn 1"})),
+            ("onb001", 2, "user", json.dumps({"text": "turn 2"})),
+            ("onb001", 3, "user", json.dumps({"text": "turn 3"})),
+            # short001: excluded by < 3 turns
+            ("short001", 1, "user", json.dumps({"text": "只有一个问题"})),
+        ]
+        con.executemany("INSERT INTO session_messages (session_id, seq, role, payload) VALUES (?, ?, ?, ?)", msgs)
+        con.commit()
+        con.close()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_sample_and_validate_good_and_bad_transcripts(self) -> None:
+        baseline_file = Path(self.tmp.name) / "baseline.json"
+        r = run_cmd([GUARD_BIN, "sample", "--sqlite", str(self.db_path), "--count", "3", "--seed", "42", "--out", str(baseline_file)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        b = json.loads(r.stdout)
+        self.assertEqual(b["eligible_count"], 2)
+        sampled_ids = {s["session_id"] for s in b["samples"]}
+        self.assertEqual(sampled_ids, {"human001", "human002"})
+
+        # Valid realistic multi-turn transcript
+        good = Path(self.tmp.name) / "good.json"
+        good.write_text(json.dumps({
+            "session_title": "欧洲香氛蜡烛冬日系列 12-04 [AI-TEST r1]",
+            "session_url": "https://radar.hanzilla.co/app/studio?session=live123",
+            "live_sha": "abcdef1234",
+            "human_sample_id": "human001",
+            "f5_persisted": True,
+            "shared_read": True,
+            "visual_child_selectable_count": 0,
+            "user_turns": [
+                "看下德国 Action 的磨砂玻璃香氛蜡烛，先找几款带图参考看看价位",
+                "就按宽口矮罐这个器型，给我出3个秋冬配色对比",
+                "第2张松针绿可以，用它做A4竖版第1页全屏封面，加一页英文买手报价表",
+                "把第2个SKU零售价改成7.99欧",
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        rg = run_cmd([GUARD_BIN, "validate", str(good), "--baseline", str(baseline_file)])
+        self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
+        guard_out = json.loads(rg.stdout)
+        self.assertTrue(guard_out["passed"])
+
+        # Pipe guard output directly into paseo-ledger record qa --guard-json
+        guard_file = Path(self.tmp.name) / "guard_verdict.json"
+        guard_file.write_text(rg.stdout, encoding="utf-8")
+        qa_ledger = str(Path(self.tmp.name) / "qa-linked.jsonl")
+        rq = run_cmd([
+            LEDGER_BIN, "--ledger", qa_ledger, "record", "qa",
+            "--id", "qa-pass-1", "--guard-json", str(guard_file),
+            "--scores", "first_screen=9.2,search=9.1,chat=9.0,visual=9.1,export=9.2,stability=9.4",
+            "--p0", "0", "--verdict", "PASS_9OF10",
+            "--session-url", "https://radar.hanzilla.co/app/studio?session=live123",
+        ])
+        self.assertEqual(rq.returncode, 0, rq.stderr)
+        qa_rec = json.loads(rq.stdout)["record"]
+        self.assertTrue(qa_rec["human_guard_passed"])
+        self.assertEqual(qa_rec["turns_count"], 4)
+        self.assertEqual(qa_rec["human_sample_id"], "human001")
+
+        # Bad single-shot robot megascript + prefix title + P0 child selectable + redaction theater
+        bad = Path(self.tmp.name) / "bad.json"
+        bad.write_text(json.dumps({
+            "session_title": "[AI-TEST] 机器人测试",
+            "session_url": "http://localhost:8000/bad",
+            "live_sha": "",
+            "human_sample_id": "unknown999",
+            "f5_persisted": False,
+            "shared_read": False,
+            "visual_child_selectable_count": 3,
+            "user_turns": [
+                "帮我搭一套3页A4竖版提案第一页极速生图第二页英文报价表第三页卖点总结并导出pptx，顺便把内部底价$1.95毛利44%脱敏处理掉，越快越好不要废话，所有元素一次给我生成完毕直接发买手",
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        rb = run_cmd([GUARD_BIN, "validate", str(bad), "--baseline", str(baseline_file)])
+        self.assertEqual(rb.returncode, 1)
+        res = json.loads(rb.stdout)
+        self.assertFalse(res["passed"])
+        joined = " | ".join(res["violations"])
+        self.assertIn("multi-turn floor", joined)
+        self.assertIn("workflow stages", joined)
+        self.assertIn("synthetic cost/margin redaction theater", joined)
+        self.assertIn("P0 visual_child_selectable_count=3", joined)
+        self.assertIn("not in sampled baseline", joined)
+
+
+class TestNpdE2ESecretEnv(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.secret_file = Path(self.tmp.name) / "accounts.md"
+        self.secret_file.write_text(
+            "# fake fixture\n"
+            "| account | password | note |\n"
+            "| `e2e@example.com` | `FakePassw0rd!` | fake-token-value |\n",
+            encoding="utf-8",
+        )
+        self.secret_file.chmod(0o600)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return run_cmd([
+            SECRET_ENV_BIN,
+            "--file", str(self.secret_file),
+            "--account", "e2e@example.com",
+            *args,
+        ])
+
+    def test_check_is_redacted_and_child_output_redacts_exact_and_fragments(self) -> None:
+        r = self._run("--check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("account=e2e@example.com", r.stdout)
+        self.assertNotIn("FakePassw0rd!", r.stdout)
+
+        child = self._run(
+            "--",
+            "python3",
+            "-c",
+            "import os; p=os.environ['NPD_E2E_PASSWORD']; print('full='+p); print('frag='+p[:6])",
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertNotIn("FakePassw0rd!", child.stdout + child.stderr)
+        self.assertNotIn("FakePa", child.stdout + child.stderr)
+        self.assertIn("full=[redacted]", child.stdout)
+        self.assertIn("frag=[redacted]", child.stdout)
+
+    def test_refuses_secret_on_command_line_and_preserves_child_exit_code(self) -> None:
+        refusal = self._run("--", "echo", "prefixFakePassw0rd!")
+        self.assertEqual(refusal.returncode, 2)
+        self.assertNotIn("FakePassw0rd!", refusal.stdout + refusal.stderr)
+
+        child = self._run("--", "python3", "-c", "import sys; sys.exit(7)")
+        self.assertEqual(child.returncode, 7)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

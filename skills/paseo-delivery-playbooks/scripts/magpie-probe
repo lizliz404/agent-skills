@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""magpie-probe: 8-token live channel liveness probe for local magpie gateway (127.0.0.1:3425)."""
+import argparse
+import difflib
+import json
+import os
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+FALLBACKS = ("group/deepseek-v4.1-flash", "volcengine/deepseek-v4-1-flash-261017", "hanzilla/claude-haiku-4-5")
+
+
+def pi_provider():
+    try:
+        d = json.load(open(os.path.join(HOME, ".pi/agent/models.json"), encoding="utf-8"))
+        p = d["providers"]["magpie"]
+        return p.get("baseUrl", "http://127.0.0.1:3425/v1").rstrip("/"), p.get("apiKey") or "magpie"
+    except Exception:
+        return "http://127.0.0.1:3425/v1", "magpie"
+
+
+def catalog():
+    try:
+        d = json.load(open(os.path.join(HOME, ".pi/agent/magpie-live-models.json"), encoding="utf-8"))
+        return {m["id"] for m in d.get("data", []) if m.get("id")}
+    except Exception:
+        return set()
+
+
+def probe(model, timeout=30):
+    base, key = pi_provider()
+    url = base + "/chat/completions"
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 8})
+    t0 = time.time()
+    try:
+        r = subprocess.run(
+            ["curl", "-s", "-m", str(timeout), url,
+             "-H", "Content-Type: application/json",
+             "-H", f"Authorization: Bearer {key}",
+             "-d", body],
+            capture_output=True, text=True, timeout=timeout + 5,
+        )
+    except Exception as exc:
+        return False, f"curl failed: {exc}", int((time.time() - t0) * 1000)
+    ms = int((time.time() - t0) * 1000)
+    if r.returncode != 0:
+        return False, f"curl rc={r.returncode} (gateway unreachable)", ms
+    txt = (r.stdout or "").strip()
+    try:
+        d = json.loads(txt)
+    except Exception:
+        return False, f"non-JSON response: {txt[:120]}", ms
+    if isinstance(d, dict) and d.get("error"):
+        e = d["error"]
+        return False, (e.get("message") if isinstance(e, dict) else str(e))[:160], ms
+    if isinstance(d, dict) and d.get("choices"):
+        return True, "", ms
+    return False, f"no choices: {txt[:120]}", ms
+
+
+def main():
+    p = argparse.ArgumentParser(description="Verify magpie model channel liveness with an 8-token request.")
+    p.add_argument("model", nargs="?", default="group/deepseek-v4.1-flash", help="Model ID to probe")
+    p.add_argument("--timeout", type=int, default=30)
+    args = p.parse_args()
+
+    model = args.model.split("/", 1)[1] if args.model.startswith("magpie/") else args.model
+    ok, err, ms = probe(model, args.timeout)
+    if ok:
+        print(f"OK {model} ({ms}ms)")
+        return 0
+    print(f"FAIL {model}: {err}", file=sys.stderr)
+    ids = catalog()
+    if ids and model not in ids:
+        near = difflib.get_close_matches(model, sorted(ids), n=3, cutoff=0.5)
+        if near:
+            print(f"Similar IDs in catalog: {', '.join(near)}", file=sys.stderr)
+    print(f"Fallbacks: {', '.join(FALLBACKS)}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
