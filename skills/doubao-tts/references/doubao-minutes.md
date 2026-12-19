@@ -1,6 +1,6 @@
 # Doubao Voice Minutes / 语音妙记 Playbook
 
-Use for native transcription **and** meeting summaries, not plain Flash ASR. Keep this playbook in `agent-skills/skills/doubao-tts/`; keep recordings, transcripts, credentials and per-run receipts outside the skill.
+Use for native transcription **and** meeting summaries, not plain Flash ASR. **Single personal recording: run `scripts/minutes-run.py` (see its docstring); it implements the route, delivery, recovery and validation below — the sections are the contract it must satisfy, not steps to redo by hand.** Keep this playbook in `agent-skills/skills/doubao-tts/`; keep recordings, transcripts, credentials and per-run receipts outside the skill.
 
 ## Route and source contract
 
@@ -112,6 +112,13 @@ An `unsupported audio format` response does not by itself prove the codec is wro
 - Counts of sentences, speakers, words, chapters, todo/Q&A are computed from actual results. Timing/anomaly checks and whole-output privacy review are complete, with gaps stated.
 - Readable Markdown distinguishes original transcript from generated minutes; result hashes match retained files. Unrequested English translation, extra packaging and repository uploads are absent.
 - All owned temporary source endpoints are closed. Auxiliary relay copies are handled under the agreed cleanup scope; a submitted task alone is never reported as finished.
+
+## Field notes baked into `minutes-run.py` (2026-12-19)
+
+- Presign with `rclone link --expire 3h`; never sign S3 by hand from `rclone.conf` (its secret is obscured → 403; R2 region is `auto`).
+- Result file URLs are under `Data.Result.<AudioTranscriptionFile|SummarizationFile|ChapterFile|InformationExtractionFile>`, not directly under `Data`.
+- Count chapters recursively (children_paras); chapter end times may exceed the source duration — record it, don't fix it.
+- Poll interval 35 s with a total timeout; query errors are retried, submit is never retried.
 
 ## Primary source
 
