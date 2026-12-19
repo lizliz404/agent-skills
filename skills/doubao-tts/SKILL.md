@@ -8,6 +8,8 @@ disable-model-invocation: true
 
 # Doubao TTS (TTS + Podcast + ASR + Voice Minutes)
 
+> **Recording → 妙记 transcript? Run `doubao-minutes <file>` and stop reading.** (Entry skill: `../doubao-minutes/SKILL.md`; this file is TTS-first and `disable-model-invocation` hides it from agents' skill lists, which is why minutes work kept getting lost here.)
+
 ## Overview
 
 Doubao / Volcengine（豆包语音）is widely regarded as **top-tier Chinese speech AI** and is the quality-default provider for Liz's writing pipeline. Prefer 火山引擎豆包 over generic TTS alternatives unless blocked.
@@ -388,7 +390,7 @@ For separate interview recordings with native minutes, read [the minutes playboo
 - Save task IDs and result files. A submit receipt is not completion; recover existing successful tasks by query/download, never by resubmission.
 - Deliver separate readable Markdown and retain reviewed raw result JSON privately. Do not generate ZIP/SRT/TXT or publish/archive recordings by default.
 
-No minutes client is bundled yet; the reference is the reusable contract, not a claim that the legacy ASR script implements minutes.
+**Default route for one personal recording: `doubao-minutes <file>` (wrapper in `../doubao-minutes`, = `scripts/minutes-run.py`)** (one command: probe → lossless ADTS remux → private R2 temp object → `rclone link` presign → download verify → submit once → poll → `Data.Result.*` download → validate → 转录纪要/录音清单 drafts → delete R2 object; resumable, never resubmits once a TaskID exists; `--dry-run` / `--render-only` are offline). The reference stays the contract; do not hand-roll SigV4, result-path guessing or Markdown assembly again. The 整理稿 is not the script's output: it belongs to the 文字整理师 (separate agent/profile).
 
 ---
 
@@ -411,7 +413,7 @@ Quota APIs exist in console OpenAPI (`QuotaMonitoring`, `UsageMonitoring`, `Reso
 
 ## Beyond this skill
 
-豆包语音 products here: TTS, Podcast, ASR, Voice Minutes (playbook; no bundled client). Adjacent (separate auth / out of default scripts):
+豆包语音 products here: TTS, Podcast, ASR, Voice Minutes (playbook + `scripts/minutes-run.py`). Adjacent (separate auth / out of default scripts):
 
 - **声音复刻** ICL 1.0/2.0 (`seed-icl-*`)
 - **异步长文本 TTS** (`/api/v3/tts/submit|query`)
@@ -477,7 +479,7 @@ VENV_PY="${VENV_PY:-python3}"   # Python with `websockets` installed for podcast
 | `scripts/podcast-generate.py` | Dual-speaker podcast WS (legacy headers) |
 | `scripts/extract-transcript.py` | Podcast NLP-only transcript JSON |
 | `scripts/asr-transcribe.py` | Flash ASR → subtitle JSON (legacy headers) |
-| `references/doubao-minutes.md` | Separate-recording native minutes, Chinese-only parameters, source delivery and safe recovery |
+| `references/doubao-minutes.md` (+ `scripts/minutes-run.py`) | Separate-recording native minutes, Chinese-only parameters, source delivery and safe recovery |
 | `references/podcast-api.md` | Podcast API + Liz defaults |
 | `references/podcast-session-learnings.md` | Protocol/quota/venv traps |
 | `references/tts-streaming-v3.md` | V3/TTS 2.0 streaming matrix |

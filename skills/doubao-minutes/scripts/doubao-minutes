@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Thin PATH entry for the Doubao Voice Minutes pipeline. Resolves its own real path (works through the
+# ~/.agents/skills symlink or ~/.local/bin symlink) and execs the single implementation in doubao-tts.
+# Install:  ln -sf <repo>/skills/doubao-minutes/scripts/doubao-minutes ~/.local/bin/doubao-minutes
+set -euo pipefail
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+impl="${DOUBAO_MINUTES_SCRIPT:-$here/../../doubao-tts/scripts/minutes-run.py}"
+[ -f "$impl" ] || { echo "doubao-minutes: implementation not found: $impl" >&2; exit 2; }
+exec python3 "$impl" "$@"

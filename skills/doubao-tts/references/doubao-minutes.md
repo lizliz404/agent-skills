@@ -1,6 +1,6 @@
 # Doubao Voice Minutes / 语音妙记 Playbook
 
-Use for native transcription **and** meeting summaries, not plain Flash ASR. Keep this playbook in `agent-skills/skills/doubao-tts/`; keep recordings, transcripts, credentials and per-run receipts outside the skill.
+Use for native transcription **and** meeting summaries, not plain Flash ASR. **Single personal recording: run `doubao-minutes <file>` (= `scripts/minutes-run.py`) (see its docstring); it implements the route, delivery, recovery and validation below — the sections are the contract it must satisfy, not steps to redo by hand.** Keep this playbook in `agent-skills/skills/doubao-tts/`; keep recordings, transcripts, credentials and per-run receipts outside the skill.
 
 ## Route and source contract
 
@@ -23,7 +23,7 @@ flowchart LR
 
 ## Authentication and endpoints
 
-Load the existing credential privately. New-console `DOUBAO_API_KEY` (aliases `DOUBAO_SPEECH_API_KEY`, `DOUBAO_TTS2_API_KEY`) uses `X-Api-Key`. Resolve the current host's secrets source; never execute another machine's absolute paths blindly. An established Linux source can be `~/.agents/secrets/bytedance-volcengine-doubao.env`; never print its values.
+Key: fixed file `~/.agents/secrets/bytedance-volcengine-doubao.env` (`DOUBAO_API_KEY`, aliases `DOUBAO_SPEECH_API_KEY`, `DOUBAO_TTS2_API_KEY`; override `$DOUBAO_ENV_FILE`). `minutes-run.py` reads it directly; never print or cat it, never search for it. Header `X-Api-Key`. Another machine: check that file's existence only, do not execute foreign absolute paths.
 
 ```text
 POST https://openspeech.bytedance.com/api/v3/auc/lark/submit
@@ -35,7 +35,14 @@ X-Api-Request-Id: <UUID, persisted for tracing>
 X-Api-Sequence: -1
 ```
 
-Do not substitute `/auc/bigmodel/recognize/flash`: Flash does not return native minutes. Legacy app/access headers differ from new-console API-key authentication; do not interchange credentials.
+Do not substitute `/auc/bigmodel/recognize/flash` for minutes: Flash returns plain text only (see "Why a URL"). Legacy app/access headers differ from new-console API-key authentication; do not interchange credentials.
+
+## Why a URL (evidence, 2026-12-19)
+
+- Official submit contract: `Input.Offline.FileURL` is the only audio field (required, "文件大小<1G 时长2小时"); `FileType` audio/video; audio MP3/WAV/AAC/FLAC/OGG. No base64, binary, chunk or TOS-handle field is documented; submit timeout is 5 s. Error 4809/4810/4811 = URL invalid / download timeout / download error: the server pulls the file itself. So the URL is a Volcengine-side hard limit, not our choice. Unlisted M4A: **unproven** either way (a failed task may still bill), so the free ~10 s lossless ADTS remux stays the default.
+- Flash ASR (`/auc/bigmodel/recognize/flash`, resource `volc.bigasr.auc_turbo`) does accept `audio.data` base64 (≤100 MB, ≤2 h, wav/mp3/ogg-opus; AAC not listed). It returns text only: no summary/chapters/todo/Q&A, and needs its own resource grant (unverified here, not tested). List prices (billing page): minutes transcription 1.8 ¥/h + 音频结构集合 0.5 ¥/h = 2.3 ¥/h; Flash 4.5 ¥/h. Minutes is cheaper and richer; Flash+own LLM summary only wins if no URL host is acceptable. ASR quality equality is **unproven**.
+- Latency of the real run (28 min, 27 MB): remux ≈10 s, download-verify 2.8 s, submit ≈5 s, server processing ≈2.3 min (the only real bottleneck), whole job ≈4.5 min. The checks are cheap insurance against an hour-long failed/duplicate paid task; the dominant cost was agent friction (finding skill/key/reference), not transport.
+- Alternatives judged: R2 private presign (current: authorized, private, deleted after; works from CN side); public temp hosts like 0x0/transfer (recording leaks to a third party, no delete guarantee); cloudflared/tailscale funnel from this machine (home uplink bound, documented slow-tunnel failure, laptop must stay up); TOS same-region (fastest in theory but needs a new bucket/AK and spend: needs a product decision, untested); public R2 bucket (widens scope: rejected).
 
 ## Established useful parameters
 
@@ -112,6 +119,13 @@ An `unsupported audio format` response does not by itself prove the codec is wro
 - Counts of sentences, speakers, words, chapters, todo/Q&A are computed from actual results. Timing/anomaly checks and whole-output privacy review are complete, with gaps stated.
 - Readable Markdown distinguishes original transcript from generated minutes; result hashes match retained files. Unrequested English translation, extra packaging and repository uploads are absent.
 - All owned temporary source endpoints are closed. Auxiliary relay copies are handled under the agreed cleanup scope; a submitted task alone is never reported as finished.
+
+## Field notes baked into `minutes-run.py` (2026-12-19)
+
+- Presign with `rclone link --expire 3h`; never sign S3 by hand from `rclone.conf` (its secret is obscured → 403; R2 region is `auto`).
+- Result file URLs are under `Data.Result.<AudioTranscriptionFile|SummarizationFile|ChapterFile|InformationExtractionFile>`, not directly under `Data`.
+- Count chapters recursively (children_paras); chapter end times may exceed the source duration — record it, don't fix it.
+- Poll interval 35 s with a total timeout; query errors are retried, submit is never retried.
 
 ## Primary source
 
