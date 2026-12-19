@@ -214,6 +214,8 @@ class TestGroups(Sandbox):
         self.assertEqual([p["source"] for p in data["provider_order"]],
                          [p["source"] for p in policy["provider_order"]])
         self.assertEqual(data["exclude_name_patterns"], policy["exclude_name_patterns"])
+        self.assertEqual(data["managed_groups"], policy["managed_groups"])
+        self.assertEqual(data["managed_groups"][0]["group"], data["group_name"])
         inline = next(p for p in policy["provider_order"] if p["source"] == "")
         self.assertEqual(data["providers"]["main"]["name"], inline["label"])
 
@@ -229,6 +231,63 @@ class TestGroups(Sandbox):
                 mm.load_policy()
         finally:
             mm.POLICY_PATH = saved
+
+
+class TestManagedGroups(Sandbox):
+    """受托管出口组：policy 是唯一入口，写错了要报错而不是静默降级。"""
+
+    def write_policy(self, **overrides):
+        policy = dict(self.policy())
+        policy.update(overrides)
+        path = self.tmp / "policy.yaml"
+        path.write_text(yaml.safe_dump(policy, allow_unicode=True), encoding="utf-8")
+        return path
+
+    def load_with(self, **overrides):
+        saved = mm.POLICY_PATH
+        try:
+            mm.POLICY_PATH = self.write_policy(**overrides)
+            return mm.load_policy()
+        finally:
+            mm.POLICY_PATH = saved
+
+    def test_real_policy_has_two_managed_groups(self):
+        policy = self.policy()
+        groups = [g["group"] for g in policy["managed_groups"]]
+        self.assertEqual(groups[0], policy["group_name"])
+        self.assertIn("AI专线", groups)
+        for g in policy["managed_groups"]:
+            self.assertIsInstance(g["verify"], list)
+            self.assertGreaterEqual(g["verify_interval_s"], 0)
+            self.assertGreater(g["verify_timeout_s"], 0)
+
+    def test_old_policy_without_managed_groups_still_works(self):
+        policy = self.load_with(managed_groups=None)
+        self.assertEqual([g["group"] for g in policy["managed_groups"]], [policy["group_name"]])
+        self.assertEqual(policy["managed_groups"][0]["verify"], [])
+
+    def test_plain_string_form_is_accepted(self):
+        policy = self.load_with(managed_groups=["节点列表", "AI专线"])
+        self.assertEqual([g["group"] for g in policy["managed_groups"]], ["节点列表", "AI专线"])
+
+    def test_group_name_drift_is_rejected(self):
+        with self.assertRaises(mm.ManagerError):
+            self.load_with(managed_groups=["AI专线", "节点列表"])
+
+    def test_duplicate_group_is_rejected(self):
+        with self.assertRaises(mm.ManagerError):
+            self.load_with(managed_groups=["节点列表", "节点列表"])
+
+    def test_non_http_verify_target_is_rejected(self):
+        with self.assertRaises(mm.ManagerError):
+            self.load_with(managed_groups=[{"group": "节点列表", "verify": ["gemini.google.com"]}])
+
+    def test_manifest_carries_managed_groups(self):
+        policy = self.policy()
+        mm.write_manifest(policy, [{"name": "x"}], {"美国": 1})
+        data = json.loads(mm.MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual([g["group"] for g in data["managed_groups"]],
+                         [g["group"] for g in policy["managed_groups"]])
 
 
 class TestPipeline(Sandbox):

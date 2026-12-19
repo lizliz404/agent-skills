@@ -221,6 +221,38 @@ decision line (`SWITCH ... — <reason>`). For the recovery half, state whether
 the cooldown expired naturally or you cleared the state file — a cleared
 cooldown is a bypassed mechanism, not a natural recovery.
 
+### 12b. Verify gate and per-group ownership (2026-12-12)
+
+A node that passes a 204 but cannot open the service is the failure mode this
+script exists for. Proven with a real broken node rather than a synthetic one:
+
+```bash
+systemctl --user stop mihomo-auto-select.timer        # quiet the timer
+S=$(sed -n 's/^secret: *//p' ~/.config/mihomo/config.yaml | tr -d "'\"")
+curl -s -X PUT -H "Authorization: Bearer $S" -H 'Content-Type: application/json' \
+  -d '{"name":"美国｜USA｜01"}' http://127.0.0.1:9090/proxies/AI%E4%B8%93%E7%BA%BF   # a latency-green / service-dead node
+python3 - ~/.local/state/mihomo-auto-select.json <<'EOF'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["groups"]["AI专线"].pop("verify_ok_at", None)
+json.dump(d, open(p, "w"))
+EOF
+python3 ~/.config/mihomo/auto-select.py --group AI专线       # watch it heal
+systemctl --user start mihomo-auto-select.timer
+```
+
+**Done when** the log shows all three beats, in order: `VERIFY ... 真连失败` for the
+current exit, then `REJECT <candidate> ... 延迟达标但真连失败` for at least one
+latency-green candidate, then `SWITCH ... （真连验收通过）`. Then confirm the
+quarantine landed in the right bucket only:
+
+```bash
+jq '.groups | map_values(.avoid)' ~/.local/state/mihomo-auto-select.json
+```
+
+The rejected node must appear under that group only, and must still be usable by
+the other group. `--dry-run` shows the decision without touching the selector,
+and `--group <name>` scopes a run while you are poking at one group.
+
 ## Gotchas that bite regardless of machine
 
 - **`pkill -f` self-match**: a `pkill -f <pattern>` whose pattern appears in
@@ -240,3 +272,10 @@ cooldown is a bypassed mechanism, not a natural recovery.
   candidate on disk, then reload, then confirm through the running core
   (`/proxies` group membership plus a real 204). "The file is correct" and "the
   core is serving it" are different claims.
+- **A hot reload can kill the TUN and never retry** (`Start TUN listening
+  error: configure tun interface: device or resource busy`). The box then runs
+  half-proxied: `:7890` still works but global capture is dead and unproxied
+  traffic leaks the real egress. After every config change: `ip link | grep
+  Meta` + a no-`-x` `curl ipinfo.io`. Missing device → `systemctl --user
+  restart mihomo`. Case file:
+  `references/2026-11-21-hot-reload-tun-death-google-region.md`.

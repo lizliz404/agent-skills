@@ -53,9 +53,11 @@ curl -s -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code} %{time_total}\n' 
 
 | 事实 | 值 |
 |---|---|
-| 机场 A（主线） | 绿树 lvshu，`proxy-provider`，mihomo 每小时自动拉 |
-| 机场 B（仅 fallback） | 快车 gfw2500，46 个内联静态节点；订阅 URL 待补，2026-10-20 起 46/46 全死 |
-| 出口组 | `节点列表`（select），由 `auto-select.py` + `mihomo-auto-select.timer` 每 10 秒决策 |
+| 机场 A（当前唯一可用） | 三毛 smjc2，`proxy-provider`，每小时自动拉；2026-12-12 已用 82%/1TiB、无到期日 |
+| 机场 B/C（已过期） | 绿树 lvshu（2026-11-07 过期、92% 流量）、泡泡 paopao（2026-12-07 过期）——节点全死，续费后按 `provider_order` 自动接回 |
+| 机场 D（仅 fallback） | 快车 gfw2500，46 个内联静态节点；订阅 URL 待补，2026-10-20 起 46/46 全死 |
+| 出口组 | `节点列表`（select）+ `AI专线`（select，Google/OpenAI 域名按规则单独走），两个都由 `auto-select.py` + `mihomo-auto-select.timer` 每 10 秒决策 |
+| 真连验收 | 带 `verify` 的组切换前会用真实目标（`节点列表`→github、`AI专线`→gemini/google）经 7890 真连一次；延迟达标但真连失败 = 隔离 1 小时（只在该组） |
 | 层级 | 机场层级 > 地区优先级：绿树还有健康节点时不会用快车的“更好地区”抢过去 |
 | 策略 SOT | `policy.yaml`（地区优先级 / 伪节点正则 / 选择器参数），脚本不得再硬编码一份 |
 | 已知坑 | `profile.store-selected: true` 会把死节点持久化；DNS 为 fake-ip；`dig` 未安装 |
@@ -75,10 +77,15 @@ curl -s -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code} %{time_total}\n' 
 3. **实测不通 + history 也不可信** → 立即切换，不受冷却期限制。
    **实测不通但 history 说它只是慢** → 算「慢而没死」，仍然受 5 分钟冷却约束，
    避免一条烂线把出口甩来甩去。
-4. **刚失败过的节点进回避名单 10 分钟**（`state.json.avoid`），防止「切走 → 又切回
-   同一个坏节点」的循环。
+4. **刚失败过的节点进回避名单 10 分钟**（`state.json.groups.<组>.avoid`），防止「切走 → 又切回
+   同一个坏节点」的循环；**真连验收失败**的节点隔离 1 小时，且只影响发现它的那个组。
 5. **全部机场都挂** → 刷 provider 健康检查 → 强制重拉订阅 → 还不行才 `notify-send`
    报警（半小时限频）。
+
+**2026-12-12 补的一条**：AI 站点全部走的 `AI专线` 是独立组，延迟健康检查对它完全
+无效（凤凰城 01 对 gstatic 204 只有 300ms，gemini/google 的 TLS 全超时）。所以每个
+组的当前出口会按 `verify_interval_s` 用真实目标重验一次；真连失败即当死节点处理，
+不需要人去发现。
 
 实测（2026-10-20，timer 10s）：把出口手动指向死节点，**10 秒内切回健康节点**。
 上限 ≈ timer 间隔（10s）+ 单次运行（约 4s，含 1 次 204 实测 + provider 刷新）。

@@ -18,8 +18,36 @@ region_order:
 region_fallback: 其他
 
 # 生成的代理组名字
+# group_name 必须等于下面 managed_groups 的第一项（主出口）。两处不一致时
+# mihomo-manager 会直接报错，而不是生成一份自相矛盾的配置。
 group_name: 节点列表            # 主出口：select 组，由 auto-select.py 控制
 health_group_suffix: 优选       # 各地区 url-test 健康检查组：美国优选 / 日本优选 / ...
+
+# 受 auto-select.py 托管的出口组。顺序 = 每轮检查顺序（第一项是主出口）。
+# 为什么不止一个组：Google/OpenAI 域名按规则单独走 AI专线，它挂了不影响别的站，
+# 别的站的健康检查也发现不了它 —— 2026-12-12 就是这么卡了 15 分钟。
+#
+# verify：切换前 + 定期用真实目标验收（经本机代理端口真连一次）。
+#   延迟达标 ≠ 能用：当天 `美国 凤凰城 01` 对 gstatic 204 只有 300ms、alive=true，
+#   但 gemini/google 的 TLS 全部超时。没有这一关，坏节点会一直绿着。
+#   硬约束：verify 的 URL 必须按 rules 真的走这个组，否则等于在测别的组。
+#     github.com -> 节点列表；gemini.google.com / google.com -> AI专线。
+managed_groups:
+  - group: 节点列表
+    probe_url: https://github.com/       # 探测 URL 必须按规则走这个组（gstatic 走的是 AI专线）
+    verify:
+      - https://github.com/
+    verify_interval_s: 180      # 每 3 分钟真连一次当前出口
+    verify_timeout_s: 10        # 每个目标的超时；整轮预算 = 10s × 目标数
+    verify_max_ms: 8000         # 超过 8s 才算能用 = 不能用（能建 TLS 但下一页要 15s 的节点）
+  - group: AI专线
+    probe_url: https://www.gstatic.com/generate_204   # gstatic 的规则目标就是 AI专线
+    verify:
+      - https://gemini.google.com/
+      - https://www.google.com/generate_204
+    verify_interval_s: 120
+    verify_timeout_s: 10
+    verify_max_ms: 8000         # gemini 正常 3~6s；卡到 8s 以上就算这个出口此刻不能用
 
 # 地区健康检查组参数（这些组存在的唯一目的是持续驱动 mihomo 的健康检查，
 # 让 auto-select.py 能读到新鲜数据）
@@ -39,9 +67,14 @@ selector:
 # 机场级顺序：整套订阅失效时立即转到下一家（地区优先级只在同一家内部起作用）。
 # source: "" = 内联节点（主线静态快照）；其余值必须是 proxy-providers 里的名字。
 # 层级高于地区：第一家只要还有健康节点，就轮不到第二家（哪怕是“更好的地区”）。
+# 2026-12-12 实测：lvshu 已于 2026-11-07 过期（92% 流量），paopao 已于 2026-12-07 过期，
+# 两家节点全部是死的；smjc 已用 82%/1TiB、无到期日，是唯一还能扛的线。
+# 所以顺序按“现实”排：smjc 主线，其余保留只为续费后能自动接回。
 provider_order:
-  - {label: 绿树 lvshu, source: lvshu}      # 主线
-  - {label: 快车 gfw2500, source: ''}       # 仅作 fallback（2026-10-20：46/46 节点全死）
+  - {label: 三毛 smjc2, source: smjc}       # 当前唯一可用（AI专线主力）
+  - {label: 绿树 lvshu, source: lvshu}      # 2026-11-07 过期，续费后自动接回
+  - {label: 泡泡 paopao, source: paopao}    # 2026-12-07 过期，续费后自动接回
+  - {label: 快车 gfw2500, source: ''}       # 内联快照，仅作 fallback（2026-10-20：46/46 节点全死）
 
 # 排除明显的「机场流量/官网信息」伪节点。可编辑的正则列表，命中即排除，
 # 并记录到 state.json 的 excluded 里。不要把这类启发式散进代码。

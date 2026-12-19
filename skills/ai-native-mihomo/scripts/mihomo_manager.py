@@ -129,7 +129,71 @@ def load_policy() -> dict:
     for entry in providers:
         if not isinstance(entry, dict) or "source" not in entry:
             raise ManagerError("policy.provider_order 每项必须是 {label, source}")
+    policy["managed_groups"] = normalize_managed_groups(policy)
     return policy
+
+
+def normalize_managed_groups(policy: dict) -> list:
+    """受托管出口组：规范 + 校验。auto-select.py 直接吃这份结构。
+
+    允许 `- 节点列表` 这种简写；写错了宁可报错也不要静默生成一份残缺 manifest
+    （那份 manifest 会喂给 timer，错一次就是几小时的“看起来在管”。）
+    """
+    raw = policy.get("managed_groups")
+    if raw is None:
+        raw = [policy["group_name"]]  # 老 policy：只有一个主出口
+    if not isinstance(raw, list) or not raw:
+        raise ManagerError("policy.managed_groups 必须是非空列表")
+    out, seen = [], set()
+    for item in raw:
+        if isinstance(item, str):
+            item = {"group": item}
+        if not isinstance(item, dict):
+            raise ManagerError("policy.managed_groups 每项必须是组名或 {group, verify, ...}")
+        name = str(item.get("group") or "").strip()
+        if not name:
+            raise ManagerError("policy.managed_groups 有空组名")
+        if name in seen:
+            raise ManagerError(f"policy.managed_groups 重复了组 {name}")
+        seen.add(name)
+        verify = item.get("verify") or []
+        if isinstance(verify, str):
+            verify = [verify]
+        if not isinstance(verify, list):
+            raise ManagerError(f"{name}.verify 必须是 URL 列表")
+        for url in verify:
+            if not isinstance(url, str) or not url.startswith("http"):
+                raise ManagerError(f"{name}.verify 里有非 http(s) 目标: {url!r}")
+        probe_url = str(item.get("probe_url") or "https://www.gstatic.com/generate_204")
+        if not probe_url.startswith("http"):
+            raise ManagerError(f"{name}.probe_url 必须是 http(s): {probe_url!r}")
+        interval = item.get("verify_interval_s", 180)
+        timeout = item.get("verify_timeout_s", 10)
+        max_ms = item.get("verify_max_ms", 8000)
+        try:
+            interval, timeout, max_ms = int(interval), float(timeout), int(max_ms)
+        except (TypeError, ValueError):
+            raise ManagerError(
+                f"{name} 的 verify_interval_s / verify_timeout_s / verify_max_ms 必须是数字"
+            )
+        if interval < 0 or timeout <= 0 or max_ms < 500:
+            raise ManagerError(
+                f"{name} 的 verify_interval_s 必须 ≥0、verify_timeout_s 必须 >0、verify_max_ms 必须 ≥500"
+            )
+        out.append({
+            "group": name,
+            "verify": list(verify),
+            "probe_url": probe_url,
+            "verify_interval_s": interval,
+            "verify_timeout_s": timeout,
+            "verify_max_ms": max_ms,
+        })
+    if policy["group_name"] != out[0]["group"]:
+        raise ManagerError(
+            f"policy.group_name（{policy['group_name']}）必须等于 managed_groups 的第一项"
+            f"（{out[0]['group']}）—— 主出口只能有一个说法"
+        )
+    return out
 
 
 def region_of(name: str, policy: dict) -> str:
@@ -452,6 +516,7 @@ def write_manifest(policy: dict, proxies, regions: dict) -> None:
         "generated_at": iso_now(),
         "policy_version": policy.get("version", 1),
         "group_name": policy["group_name"],
+        "managed_groups": policy.get("managed_groups") or [],
         "region_order": list(policy["region_order"]),
         "region_fallback": policy["region_fallback"],
         "health_group_suffix": policy["health_group_suffix"],
@@ -525,6 +590,56 @@ def cmd_seed(args) -> int:
     return 0
 
 
+def merged_sources(policy: dict) -> dict:
+    """加载 base + sources/ 快照，按 policy 合并成最终节点表。
+
+    reconcile 与 manifest 共用这一条合并路径（不允许两份“大概一样”的合并逻辑）：
+    manifest 里的节点计数 / 地区分布必须和真配置同源，否则 auto-select.py 看到
+    的数字就是假的。
+    """
+    base_cfg, base_proxies = load_base(policy)
+    extra = [p for p in list_inputs() if p != BASE_FILE]
+    _, stable = settle(extra)
+    if extra and not stable:
+        raise ManagerError("输入文件仍在变化（疑似正在复制），本次跳过")
+
+    sources = [(str(BASE_FILE), base_proxies)]
+    inputs_meta = [{
+        "path": str(BASE_FILE),
+        "sha256": file_sha256(BASE_FILE),
+        "proxies": len(base_proxies),
+        "schema": "seed-base",
+    }]
+    for path in extra:
+        proxies, schema = read_input(path)
+        sources.append((str(path), proxies))
+        inputs_meta.append({
+            "path": str(path),
+            "sha256": file_sha256(path),
+            "proxies": len(proxies),
+            "schema": schema,
+        })
+
+    proxies, conflicts, fixes, excluded = merge_proxies(sources, policy)
+    if not proxies:
+        raise ManagerError("合并后没有任何节点，拒绝生成空配置")
+
+    regions: dict = {}
+    for p in proxies:
+        r = region_of(p["name"], policy)
+        regions[r] = regions.get(r, 0) + 1
+
+    return {
+        "base_cfg": base_cfg,
+        "proxies": proxies,
+        "regions": regions,
+        "conflicts": conflicts,
+        "fixes": fixes,
+        "excluded": excluded,
+        "inputs_meta": inputs_meta,
+    }
+
+
 def cmd_reconcile(args) -> int:
     policy = load_policy()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -536,43 +651,11 @@ def cmd_reconcile(args) -> int:
     started = time.time()
     previous = read_state()
     try:
-        base_cfg, base_proxies = load_base(policy)
+        merged = merged_sources(policy)
+        base_cfg = merged["base_cfg"]
+        proxies = merged["proxies"]
+        regions = merged["regions"]
         secret = api_secret(base_cfg)
-
-        extra = [p for p in list_inputs() if p != BASE_FILE]
-        _, stable = settle(extra)
-        if extra and not stable:
-            raise ManagerError("输入文件仍在变化（疑似正在复制），本次跳过")
-
-        sources = [(str(BASE_FILE), base_proxies)]
-        inputs_meta = [
-            {
-                "path": str(BASE_FILE),
-                "sha256": file_sha256(BASE_FILE),
-                "proxies": len(base_proxies),
-                "schema": "seed-base",
-            }
-        ]
-        for path in extra:
-            proxies, schema = read_input(path)
-            sources.append((str(path), proxies))
-            inputs_meta.append(
-                {
-                    "path": str(path),
-                    "sha256": file_sha256(path),
-                    "proxies": len(proxies),
-                    "schema": schema,
-                }
-            )
-
-        proxies, conflicts, fixes, excluded = merge_proxies(sources, policy)
-        if not proxies:
-            raise ManagerError("合并后没有任何节点，拒绝生成空配置")
-
-        regions: dict = {}
-        for p in proxies:
-            r = region_of(p["name"], policy)
-            regions[r] = regions.get(r, 0) + 1
 
         cfg = build_config(base_cfg, proxies, policy)
         text = render_config(cfg, policy)
@@ -587,10 +670,10 @@ def cmd_reconcile(args) -> int:
             "last_success_at": previous.get("last_success_at"),
             "active_config_nodes": len(proxies),
             "regions": regions,
-            "inputs": inputs_meta,
-            "normalized": {"fingerprint_fixed": sum(1 for f in fixes if "fingerprint" in f["fix"])},
-            "conflicts": conflicts,
-            "excluded": excluded,
+            "inputs": merged["inputs_meta"],
+            "normalized": {"fingerprint_fixed": sum(1 for f in merged["fixes"] if "fingerprint" in f["fix"])},
+            "conflicts": merged["conflicts"],
+            "excluded": merged["excluded"],
             "last_error": None,
             "duration_s": round(time.time() - started, 2),
         }
@@ -601,8 +684,8 @@ def cmd_reconcile(args) -> int:
             write_state(state)
             print(f"[dry-run] candidate 校验通过：{len(proxies)} 个节点，未改动 live")
             print(f"  地区分布 : {regions}")
-            print(f"  冲突重命名: {len(conflicts)}   fingerprint 规范化: {state['normalized']['fingerprint_fixed']}")
-            print(f"  排除伪节点: {len(excluded)}")
+            print(f"  冲突重命名: {len(merged['conflicts'])}   fingerprint 规范化: {state['normalized']['fingerprint_fixed']}")
+            print(f"  排除伪节点: {len(merged['excluded'])}")
             print(f"  candidate: {CANDIDATE}  sha256={state['active_config_sha256'][:16]}")
             return 0
 
@@ -630,7 +713,7 @@ def cmd_reconcile(args) -> int:
         print(f"reconcile 完成：{len(proxies)} 个节点 / {len(regions)} 个地区 / {state['duration_s']}s")
         print(f"  live    : {LIVE}  sha256={new_sha[:16]}")
         print(f"  备份    : {backup}")
-        print(f"  重命名  : {len(conflicts)}   fingerprint 规范化: {state['normalized']['fingerprint_fixed']}   排除: {len(excluded)}")
+        print(f"  重命名  : {len(merged['conflicts'])}   fingerprint 规范化: {state['normalized']['fingerprint_fixed']}   排除: {len(merged['excluded'])}")
         return 0
 
     except ManagerError as exc:
@@ -642,6 +725,27 @@ def cmd_reconcile(args) -> int:
         return 1
     finally:
         release_lock(lock)
+
+
+def cmd_manifest(args) -> int:
+    """只重建 manifest.json，不碰 live config、不热重载。
+
+    用途：只改了 policy 里 selector / provider_order / managed_groups 这类
+    只影响 auto-select.py 的字段。走 reconcile 会重生成整份配置并热载，而热载
+    可能把 TUN 打死（2026-11-21 事故）——没必要付这个风险。
+    """
+    policy = load_policy()
+    merged = merged_sources(policy)
+    write_manifest(policy, merged["proxies"], merged["regions"])
+    groups = ", ".join(
+        f"{g['group']}({len(g['verify'])} 目标/{(g['verify_interval_s'])}s)" if g["verify"]
+        else f"{g['group']}(仅延迟)"
+        for g in policy["managed_groups"]
+    )
+    print(f"manifest 已更新：{len(merged['proxies'])} 个节点 / {len(merged['regions'])} 个地区")
+    print(f"  托管组  : {groups}")
+    print(f"  文件    : {MANIFEST}")
+    return 0
 
 
 def cmd_validate(args) -> int:
@@ -752,6 +856,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="看上次结果、节点数、地区分布、错误")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser(
+        "manifest",
+        help="只重建 manifest.json（策略/托管组变更用，不碰 live、不热载）",
+    )
+    p.set_defaults(func=cmd_manifest)
 
     p = sub.add_parser("rollback", help="用最近的备份恢复 live 并热重载")
     p.add_argument("--list", action="store_true", help="只列出可用备份")

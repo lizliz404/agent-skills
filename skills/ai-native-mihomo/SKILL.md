@@ -421,7 +421,12 @@ Two traps when reading this layer:
   Chrome bind the multicast address `224.0.0.251:5353`. Seeing both is normal.
   `device or resource busy` on a **hot reload** is likewise usually the previous
   TUN not yet released — re-check after a clean restart before calling it a
-  real failure.
+  real failure. **But it may also be the TUN's last breath**: a config PATCH can
+  strand the box with the TUN permanently absent while `:7890` keeps serving —
+  half-proxied, direct egress leaking. After ANY reload, confirm the device
+  still exists (`ip link | grep Meta`) and a no-`-x` curl still exits via proxy
+  before trusting the change. Case file:
+  `references/2026-11-21-hot-reload-tun-death-google-region.md`.
 
 ## Why the GUIs are disposable — and why full delegation wins
 
@@ -528,8 +533,8 @@ Concrete instance of the pattern (paths/secret are machine-specific):
 | Geo data | `~/.config/mihomo/{GeoIP,GeoSite}.dat` (reused from FlClash data dir) |
 | Service | `~/.config/systemd/user/mihomo.service` → `systemctl --user ...` |
 | Diagnostics | `scripts/mihomo-doctor` + `TRIAGE.md` (both in this skill; `~/.local/bin/mihomo-doctor` symlinks to the script) |
-| Selector | `mihomo-auto-select.timer` (10 s) + `scripts/auto-select.py`, policy in `policy.yaml` |
-| Providers | `proxy-provider` 绿树 lvshu = primary (hourly refresh); inline 快车 gfw2500 = fallback only (no subscription URL, 46/46 dead as of 2026-10-20) |
+| Selector | `mihomo-auto-select.timer` (10 s) + `scripts/auto-select.py`, policy in `policy.yaml`; owns every group in `managed_groups` (currently `节点列表` + `AI专线`) |
+| Providers | 三毛 smjc2 = the only live line as of 2026-12-12 (82% of 1 TiB used); 绿树 lvshu expired 2026-11-07 (92% used) and 泡泡 paopao expired 2026-12-07 — both kept in `provider_order` so they come back automatically after renewal; inline 快车 gfw2500 = fallback only (46/46 dead 2026-10-20) |
 | API | `http://127.0.0.1:9090`, secret: real value in `~/.config/mihomo/config.yaml` (never copy secrets into docs) |
 | Proxy port | `127.0.0.1:7890` (mixed, `allow-lan: true` for LAN devices) |
 | Legacy GUI | FlClash AppImage extracted at `~/Downloads/squashfs-root`; launch with `LD_LIBRARY_PATH=lib:syslibs` (bundled legacy libstdc++ breaks EGL on rolling mesa — bypass bundled libs, symlink only `libkeybinder-3.0.so.0`) |
@@ -539,7 +544,7 @@ Machine tooling shipped with this skill (same directory):
 | Path | What |
 |---|---|
 | `scripts/mihomo-doctor` | one-command triage (see Triage first) |
-| `scripts/auto-select.py` | exit selector: airport tier → region priority, fallback, avoid list |
+| `scripts/auto-select.py` | exit selector: airport tier → region priority, fallback, avoid/quarantine list, real-target verification |
 | `scripts/mihomo_manager.py` | profile ingestion / merge / validate / atomic promote / rollback |
 | `policy.yaml` | policy SOT for this machine (region order, airport order, junk patterns, selector knobs) |
 | `units/`, `tests/`, `references/mihomo-manager.md` | systemd units, offline tests, manager docs |
@@ -547,3 +552,56 @@ Machine tooling shipped with this skill (same directory):
 | `references/2026-11-18-self-hosted-vs-airport-ip-risk.md` | 对上述论点的评估：共享出口风险、独享 IP 的限度、与本 skill 的关系 |
 
 Full reproduction steps with per-step completion criteria: [RUNBOOK.md](RUNBOOK.md).
+
+### Hosted exit groups (`managed_groups`, 2026-12-12)
+
+`policy.yaml` declares every select group the selector owns. The first entry is the
+main exit and must equal `group_name` (the manager refuses to build a manifest when
+they disagree, so "which group is primary" can never have two answers).
+
+| group | why it needs its own ownership | `verify` targets |
+|---|---|---|
+| `节点列表` | everything not otherwise routed (`MATCH`) | `https://github.com/` |
+| `AI专线` | Google/OpenAI domains route here; when it rots the rest of the web stays fine, so nothing else can notice | `https://gemini.google.com/` + `https://www.google.com/generate_204` |
+
+- **`verify` targets must be routed by `rules` into that same group**, otherwise the
+  probe exercises a different exit and the gate lies.
+- **Latency health proves the node is alive, not that the service works.** On
+  2026-12-12 `美国 凤凰城 01` answered a gstatic 204 in ~300 ms (`alive=true`,
+  `delay=306`) while every `gemini.google.com` / `www.google.com` TLS handshake
+  timed out. Nothing latency-based can see that; the real-target gate can.
+- **The probe reads real body**: `verify` fetches up to 64 KiB within
+  `verify_max_ms` (8 s). A node can complete a TLS handshake in 300 ms and still take
+  20 s to return first paint — mihomo's `url-test` and a bare `HEAD` both miss that.
+  Measured 2026-12-12: `凤凰城 01` = 27 KB / 8 s (dead-slow), `凤凰城 06` = 880 KB /
+  2.5 s on the same URL.
+- **`probe_url` per group decides the cheap e2e check** and must route to that group
+  (`gstatic` routes to `AI专线`, so `节点列表` probes `github.com`). Probing the wrong
+  group reports the other group's health as this one's.
+- **Learned speed per node**: successful verifications record how long a node took to
+  read the real target (`node_ms`, 1 h TTL). Inside one tier (same airport/region/
+  multiplier) the selector then prefers the node that has actually been fast, instead
+  of the one with the prettiest 204 latency.
+- **Switch protocol**: PUT the candidate → probe the verify targets through the
+  local mixed port → keep it on success. On failure: quarantine that node for
+  `QUARANTINE_SECONDS` (1 h, *inside that group only* — a node can be bad for
+  Google and fine for GitHub) and try the next candidate (max 2 per run). If every
+  candidate fails, revert the selector to its previous value and notify at most
+  once per 30 min.
+- **Subscription health is reported too** (`NOTICE 订阅 ...`): expiry and ≥85% quota are
+  printed every run and notified once a day. Green nodes on a single expiring line are
+  still a single expiring line — no selector can add bandwidth.
+- **Periodic verification**: the current exit is re-probed every
+  `verify_interval_s` (120 s for `AI专线`, 180 s for `节点列表`), not every 10 s —
+  the timer stays cheap while a bad exit still gets caught within ~2 minutes.
+  One soft miss only records a mark (`verify_miss`); a second consecutive miss hands
+  the exit to the candidate. If every candidate fails too, the selector reverts to
+  the previous node and holds still for 10 min (`hold_until`) — at that point the
+  line, not the node, is the problem.
+- **State is namespaced per group** in `~/.local/state/mihomo-auto-select.json`
+  (`groups.<name>`: `last_switch`, `avoid`, `verify_ok_at`, `verify_fail`). v1 flat
+  state files auto-migrate into the first group on the next run.
+- **Changing selector policy does not need a config reload.** `python3
+  scripts/mihomo_manager.py manifest` rebuilds `manifest.json` from `policy.yaml`
+  without touching the live config — a hot reload can kill the TUN and leak the
+  real IP (see `references/2026-11-21-hot-reload-tun-death-google-region.md`).
