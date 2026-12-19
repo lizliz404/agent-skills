@@ -8,6 +8,8 @@ disable-model-invocation: true
 
 # Doubao TTS (TTS + Podcast + ASR + Voice Minutes)
 
+> **Recording → 妙记 transcript? Run `doubao-minutes <file>` and stop reading.** (Entry skill: `../doubao-minutes/SKILL.md`; this file is TTS-first and `disable-model-invocation` hides it from agents' skill lists, which is why minutes work kept getting lost here.)
+
 ## Overview
 
 Doubao / Volcengine（豆包语音）is widely regarded as **top-tier Chinese speech AI** and is the quality-default provider for Liz's writing pipeline. Prefer 火山引擎豆包 over generic TTS alternatives unless blocked.
@@ -388,7 +390,7 @@ For separate interview recordings with native minutes, read [the minutes playboo
 - Save task IDs and result files. A submit receipt is not completion; recover existing successful tasks by query/download, never by resubmission.
 - Deliver separate readable Markdown and retain reviewed raw result JSON privately. Do not generate ZIP/SRT/TXT or publish/archive recordings by default.
 
-**Default route for one personal recording: `scripts/minutes-run.py`** (one command: probe → lossless ADTS remux → private R2 temp object → `rclone link` presign → download verify → submit once → poll → `Data.Result.*` download → validate → 转录纪要/录音清单 drafts → delete R2 object; resumable, never resubmits once a TaskID exists; `--dry-run` / `--render-only` are offline). The reference stays the contract; do not hand-roll SigV4, result-path guessing or Markdown assembly again. The 整理稿 is not the script's output: it belongs to the 文字整理师 (separate agent/profile).
+**Default route for one personal recording: `doubao-minutes <file>` (wrapper in `../doubao-minutes`, = `scripts/minutes-run.py`)** (one command: probe → lossless ADTS remux → private R2 temp object → `rclone link` presign → download verify → submit once → poll → `Data.Result.*` download → validate → 转录纪要/录音清单 drafts → delete R2 object; resumable, never resubmits once a TaskID exists; `--dry-run` / `--render-only` are offline). The reference stays the contract; do not hand-roll SigV4, result-path guessing or Markdown assembly again. The 整理稿 is not the script's output: it belongs to the 文字整理师 (separate agent/profile).
 
 ---
 

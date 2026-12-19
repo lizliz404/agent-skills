@@ -9,10 +9,17 @@ Idempotent: every stage records itself in <workdir>/state.json. Re-running with 
 resumes; once a TaskID exists the script only queries/downloads and NEVER resubmits. If a submit
 response was lost (state 'submitting' without task id) it stops and asks for a human decision.
 
-Secrets: key read from ~/.agents/secrets/bytedance-volcengine-doubao.env, never printed. The
+Secrets: key read from ~/.agents/secrets/bytedance-volcengine-doubao.env (override: $DOUBAO_ENV_FILE;
+a DOUBAO_API_KEY already in the environment wins), never printed. Only --workdir/--title are optional now:
+workdir defaults to ~/.cache/doubao-minutes/<file-stem>, title to the file stem. The
 presigned URL lives only in <workdir>/.presigned-url (0600) and is removed with the R2 object.
 
+Why upload at all: the minutes submit API takes Input.Offline.FileURL only (no base64/binary field in the
+official docs), so a URL the Volcengine side can fetch is a hard requirement, not our choice.
+
 Examples:
+  doubao-minutes rec.m4a                                            # everything else is defaulted
+  doubao-minutes --check                                            # offline preflight: key/ffmpeg/rclone, prints no secrets
   minutes-run.py rec.m4a --workdir /tmp/rec --title "26.12.19-看完美剧硅谷复盘" --label 看完美剧硅谷复盘
   minutes-run.py --workdir /tmp/rec --title T --render-only        # offline, from results/*.json (fixtures)
   minutes-run.py rec.m4a --workdir /tmp/rec --dry-run              # offline: probe + plan, no network/API
@@ -22,7 +29,8 @@ from datetime import datetime, timezone
 
 HOST = "https://openspeech.bytedance.com"
 RESULT_FILES = ("AudioTranscriptionFile", "SummarizationFile", "ChapterFile", "InformationExtractionFile")
-SECRET = os.path.expanduser("~/.agents/secrets/bytedance-volcengine-doubao.env")
+# Fixed location of the Doubao key file on this host. Read it directly; never ask where it is, never print it.
+SECRET = os.path.expanduser(os.environ.get("DOUBAO_ENV_FILE", "~/.agents/secrets/bytedance-volcengine-doubao.env"))
 
 
 def log(*a):
@@ -99,6 +107,11 @@ def verify_download(url, local):
 
 
 def api_key():
+    for n in ("DOUBAO_API_KEY", "DOUBAO_SPEECH_API_KEY", "DOUBAO_TTS2_API_KEY"):
+        if os.environ.get(n):
+            return os.environ[n]
+    if not os.path.exists(SECRET):
+        sys.exit(f"Doubao key file missing: {SECRET} (set $DOUBAO_ENV_FILE or $DOUBAO_API_KEY)")
     env = {}
     for line in open(SECRET):
         m = re.match(r"\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.+)", line.strip())
@@ -257,12 +270,31 @@ def render_manifest(title, st, stats, fixes):
 """
 
 
+def preflight(remote):
+    """Offline-ish readiness report. Booleans only: no secret value is ever printed."""
+    import shutil
+    rows = []
+    try:
+        api_key(); rows.append(("api key", True, f"found (value hidden), file {SECRET}"))
+    except SystemExit as e:
+        rows.append(("api key", False, str(e)))
+    for t in ("ffmpeg", "ffprobe", "rclone"):
+        rows.append((t, bool(shutil.which(t)), shutil.which(t) or "not on PATH"))
+    name = remote.split(":")[0] + ":"
+    r = sh(["rclone", "listremotes"]) if shutil.which("rclone") else None
+    rows.append((f"rclone remote {name}", bool(r and name in r.stdout.split()), "configured" if r and name in r.stdout.split() else "missing"))
+    for n, ok, d in rows:
+        print(f"{'OK  ' if ok else 'FAIL'} {n}: {d}")
+    return all(ok for _, ok, _ in rows)
+
+
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", nargs="?", help="source recording (m4a/aac)")
-    ap.add_argument("--workdir", required=True)
-    ap.add_argument("--title", required=True, help="event name, e.g. 26.12.19-看完美剧硅谷复盘")
+    ap.add_argument("--workdir", help="default: ~/.cache/doubao-minutes/<file-stem>")
+    ap.add_argument("--title", help="event name, e.g. 26.12.19-看完美剧硅谷复盘 (default: file stem)")
+    ap.add_argument("--check", action="store_true", help="preflight only: key file, ffmpeg, rclone remote; no network upload, no secrets printed")
     ap.add_argument("--out-dir", help="where to write the .md drafts (default: workdir/out)")
     ap.add_argument("--remote", default="r2:lizliz-media/video-minutes", help="rclone remote prefix for the temp object")
     ap.add_argument("--fixes", help="JSON file: [[wrong, right], ...] applied to 原始转录 only")
@@ -271,6 +303,16 @@ def main():
     ap.add_argument("--render-only", action="store_true", help="skip everything, build md from workdir/results/*.json")
     a = ap.parse_args()
 
+    if a.check:
+        sys.exit(0 if preflight(a.remote) else 1)
+    stem = os.path.splitext(os.path.basename(a.src))[0] if a.src else None
+    if not a.workdir:
+        if not stem:
+            sys.exit("--workdir required with --render-only")
+        a.workdir = os.path.join(os.path.expanduser("~/.cache/doubao-minutes"), stem)
+    a.title = a.title or stem
+    if not a.title:
+        sys.exit("--title required with --render-only")
     wd = os.path.abspath(a.workdir); os.makedirs(wd, exist_ok=True)
     st = State(wd)
     out = os.path.abspath(a.out_dir or os.path.join(wd, "out")); os.makedirs(out, exist_ok=True)
@@ -294,16 +336,16 @@ def main():
             log("existing task id:", st.d.get("task_id") or "none (would submit once)")
             return
         if "aac_sha256" not in st.d:
-            n = remux(src, aac, pr["codec"])
+            t0 = time.time(); n = remux(src, aac, pr["codec"])
             st.set(aac_name=os.path.basename(aac), aac_size=os.path.getsize(aac), aac_sha256=sha256(aac), decoded_bytes=n)
-            log("remux lossless ok")
+            log(f"remux lossless ok ({time.time()-t0:.1f}s)")
         if not st.d.get("task_id"):
             if st.d.get("submit_state") == "submitting":
                 sys.exit("previous submit has no TaskID (response lost?). DO NOT auto-resubmit: check console/billing, then set task_id in state.json")
             if not st.d.get("uploaded"):
-                r = sh(["rclone", "copyto", aac, remote, "--transfers", "1"]); 
+                t0 = time.time(); r = sh(["rclone", "copyto", aac, remote, "--transfers", "1"])
                 if r.returncode: sys.exit("upload failed: " + r.stderr[:300])
-                st.set(uploaded=remote, remote=remote)
+                st.set(uploaded=remote, remote=remote); log(f"upload ok ({time.time()-t0:.1f}s)")
             url = presign(st.d["remote"], wd)
             verify_download(url, aac)
             key = api_key(); rid = str(uuid.uuid4())
