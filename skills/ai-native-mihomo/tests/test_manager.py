@@ -393,11 +393,19 @@ class TestPipeline(Sandbox):
         self.assertEqual(mm.LIVE.read_text(encoding="utf-8"), before)
         self.assertFalse(mm.MANIFEST.exists())
 
+    def test_build_config_preserves_base_only_groups_and_lazily_checks_regions(self):
+        policy = self.policy()
+        proxies, _, _, _ = mm.merge_proxies([("f", mm.read_input(FIX / "full_config.yaml")[0])], policy)
+        cfg = mm.build_config({"proxy-groups": [{"name": "自定义组", "type": "select", "proxies": ["x"]}, {"name": "AI专线", "type": "select", "proxies": ["x"]}]}, proxies, policy)
+        names = [g["name"] for g in cfg["proxy-groups"]]
+        self.assertIn("自定义组", names)
+        self.assertTrue(all(g["lazy"] for g in cfg["proxy-groups"] if g["name"].endswith(policy["health_group_suffix"])))
+
     def test_render_is_bit_identical(self):
         """同样输入必须生成逐字节相同的 config（时间戳不进去）。"""
         policy = self.policy()
         proxies, _, _, _ = mm.merge_proxies([("f", mm.read_input(FIX / "full_config.yaml")[0])], policy)
-        cfg = mm.build_config({"log-level": "info"}, proxies, policy)
+        cfg = mm.build_config({"log-level": "info", "proxy-groups": [{"name": "AI专线", "type": "select", "proxies": ["x"]}]}, proxies, policy)
         self.assertEqual(mm.render_config(cfg, policy), mm.render_config(cfg, policy))
 
     def test_dry_run_idempotent(self):

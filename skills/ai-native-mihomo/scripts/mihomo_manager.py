@@ -356,9 +356,19 @@ def build_groups(proxy_names, policy: dict):
 
 
 def build_config(base_cfg: dict, proxies, policy: dict) -> dict:
-    cfg = {k: v for k, v in base_cfg.items() if k not in ("proxies", "proxy-groups")}
+    cfg = {k: v for k, v in base_cfg.items() if k not in ("proxies",)}
     cfg["proxies"] = proxies
-    cfg["proxy-groups"] = build_groups([p["name"] for p in proxies], policy)
+    generated = {g["name"]: g for g in build_groups([p["name"] for p in proxies], policy)}
+    preserved = []
+    for group in base_cfg.get("proxy-groups") or []:
+        name = group.get("name")
+        if not isinstance(name, str) or name in generated:
+            continue
+        preserved.append(dict(group))
+    cfg["proxy-groups"] = list(generated.values()) + preserved
+    missing = [g["group"] for g in policy.get("managed_groups") or [] if g["group"] not in generated and g["group"] not in {g["name"] for g in preserved}]
+    if missing:
+        raise ManagerError(f"生成配置缺少托管组: {', '.join(missing)}")
     return cfg
 
 
@@ -424,7 +434,7 @@ def load_base(policy: dict):
     proxies = data.get("proxies")
     if not isinstance(proxies, list) or not proxies:
         raise ManagerError(f"base 缺 proxies 列表: {BASE_FILE}")
-    cfg = {k: v for k, v in data.items() if k not in ("proxies", "proxy-groups")}
+    cfg = {k: v for k, v in data.items() if k != "proxies"}
     return cfg, proxies
 
 

@@ -27,3 +27,8 @@ proxies:
     tls: true
     servername: example.invalid
     client-fingerprint: safari
+proxy-groups:
+  - name: AI专线
+    type: select
+    use: [smjc, paopao]
+    filter: '^美国'

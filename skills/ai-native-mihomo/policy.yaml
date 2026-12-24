@@ -56,7 +56,7 @@ health_group:
   url: https://www.gstatic.com/generate_204
   interval: 60
   tolerance: 50
-  lazy: false
+  lazy: true
 
 # 写进 manifest.json，供 auto-select.py 读取，避免脚本里再硬编码一份
 selector:

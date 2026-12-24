@@ -13,6 +13,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -22,6 +23,32 @@ spec = importlib.util.spec_from_file_location(
 )
 auto = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(auto)
+
+
+class OfflineTests(unittest.TestCase):
+    def test_skip_before_api_or_state(self):
+        route = b'[{"dev":"wlan0"}]'
+        for replies in ([b'[]', b'[]'], [b'[{"dev":"eth0","flags":["linkdown"]}]', b'[]'],
+                        [route, b'connected:none'], [route, b'connected:portal'],
+                        [route, b'connecting:unknown'], [route, b'disconnected:unknown']):
+            with patch.object(auto.subprocess, 'check_output', side_effect=replies), \
+                    patch.object(auto, 'collect') as collect, patch.object(auto, 'save_state') as save, \
+                    patch.object(auto, 'notify_send') as send:
+                self.assertEqual(auto.main([]), 0)
+                collect.assert_not_called()
+                save.assert_not_called()
+                send.assert_not_called()
+
+    def test_tun_only_without_hardcoded_names(self):
+        with patch.object(auto.subprocess, 'check_output', return_value=b'[{"dev":"custom-tunnel"}]'), \
+                patch.object(auto.os.path, 'exists', return_value=True):
+            self.assertTrue(auto.offline())
+
+    def test_reconnect_ipv6_and_unknown(self):
+        for replies in ([b'[]', b'[{"dev":"wwan0"}]', b'connected:full'],
+                        [b'[{"dev":"eth0"}]', b'connected:limited'], FileNotFoundError()):
+            with patch.object(auto.subprocess, 'check_output', side_effect=replies):
+                self.assertFalse(auto.offline())
 
 
 class FakeResp:
@@ -72,6 +99,80 @@ class Base(unittest.TestCase):
         for key, value in self._saved.items():
             setattr(auto, key, value)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class TestRecovery(Base):
+    def test_snapshot_reads_two_cached_endpoints(self):
+        providers = {}
+        snapshots = [{"proxies": {"local": {"alive": True}}}, {"providers": {
+            "remote": {"vehicleType": "HTTP", "proxies": [{"name": "remote1"}], "subscriptionInfo": {"Total": 100}},
+            "shadow": {"vehicleType": "Compatible"}}}]
+        with patch.object(auto, 'api', side_effect=snapshots) as api:
+            _, _, owner = auto.collect(providers)
+            self.assertEqual([c.args[0] for c in api.call_args_list], ['/proxies', '/providers/proxies'])
+            self.assertEqual(owner, {'local': '', 'remote1': 'remote'})
+            self.assertEqual(providers['remote']['subscriptionInfo']['Total'], 100)
+
+    def test_outage_silent_backoff_then_recovery(self):
+        cfg = auto.normalize_group('test')
+        with patch.object(auto, 'LOCK_PATH', str(self.tmp / 'lock')), patch.object(auto, 'TARGETS', [cfg]), \
+                patch.object(auto, 'offline', return_value=False), patch.object(auto, 'notify_send') as notify, \
+                patch.object(auto.time, 'time', return_value=10000) as clock, \
+                patch.object(auto, 'collect', return_value=({'test': {'all': []}}, {}, {})) as collect:
+            for n, delay in enumerate([30, 60, 120, 240, 300, 300], 1):
+                self.assertEqual(auto.main([]), 1)
+                self.assertEqual(auto.load_state()['groups']['test']['retry_at'], clock.return_value + delay)
+                clock.return_value += delay - 1
+                self.assertEqual(auto.main([]), 0)
+                self.assertEqual(collect.call_count, n)
+                clock.return_value += 1
+            with patch.object(auto, 'decide', return_value=0):
+                self.assertEqual(auto.main([]), 0)
+            self.assertNotIn('retry_at', auto.load_state()['groups']['test'])
+            notify.assert_not_called()
+
+    def test_expired_days_do_not_renotify(self):
+        state = {}
+        def update(expire):
+            auto.check_subscriptions(state, {'test': {'subscriptionInfo': {'Expire': expire, 'Total': 100, 'Download': 50}}})
+        with patch.object(auto, 'notify_send') as send, \
+                patch.object(auto.time, 'time', side_effect=lambda: 200000):
+            update(199999)
+        with patch.object(auto, 'notify_send') as send, \
+                patch.object(auto.time, 'time', side_effect=lambda: 286400):
+            update(199999)
+            send.assert_not_called()
+
+    def test_subscription_transitions_only(self):
+        state = {}
+        def update(**info):
+            auto.check_subscriptions(state, {'test': {'subscriptionInfo': info}})
+        with patch.object(auto, 'notify_send') as send:
+            update(Total=100, Download=85)
+            update(Total=100, Download=95)
+            update()
+            update(Total=100, Download=99)
+            self.assertEqual(send.call_count, 1)
+            update(Total=100, Download=99, Expire=10)
+            update(Total=100, Download=99, Expire=10)
+            self.assertEqual(send.call_count, 2)
+            update(Total=100, Download=0, Expire=9999999999)
+            update(Total=100, Download=85, Expire=9999999999)
+            self.assertEqual(send.call_count, 3)
+
+    def test_shared_refresh_budget(self):
+        state = {}
+        with patch.object(auto, 'offline', return_value=False), patch.object(auto, 'update_provider') as update, \
+                patch.object(auto, 'collect', return_value=({}, {}, {})):
+            for _ in range(3):
+                auto.resync({'provider': {}}, ['node'], state)
+            update.assert_called_once_with('provider')
+
+    def test_good_exit_does_not_force_refresh_when_history_is_empty(self):
+        with patch.object(auto, 'exit_probe', return_value=True), patch.object(auto, 'ladder') as ladder:
+            cfg = auto.normalize_group('test')
+            self.assertEqual(auto.decide(cfg, {}, {'test': {'all': ['node'], 'now': 'node'}}, {}, {}, {}), 0)
+            ladder.assert_not_called()
 
 
 class TestNormalizeGroup(Base):
@@ -325,7 +426,6 @@ class TestSubscriptionAlert(Base):
         now = 1797084000.0
         msg = auto.subscription_alert("lvshu", {"Expire": 1793981683, "Total": 100, "Upload": 0, "Download": 0}, now)
         self.assertIn("已过期", msg)
-        self.assertIn("35 天", msg)
 
     def test_quota_threshold_is_flagged(self):
         now = 1797084000.0

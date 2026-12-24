@@ -8,6 +8,10 @@ license: MIT
 
 # AI-native mihomo proxy stack
 
+## Offline is normal
+
+See [scope and limits](README.md) before changing detection. The selector checks local default routes and cached NetworkManager state. Offline or captive sessions skip the cycle. Limited or unknown connectivity keeps recovery available. The selector reads two local snapshots for nodes, history and subscriptions. Failed groups back off independently from 30 s to 5 min. Automatic connection recovery never posts desktop notifications. The core's own timers and manual doctor runs remain independent.
+
 ## Triage first — one command, then doctrine
 
 **"Is the proxy broken?" is a fixed question. Answer it with a fixed command,
@@ -586,10 +590,9 @@ they disagree, so "which group is primary" can never have two answers).
   local mixed port → keep it on success. On failure: quarantine that node for
   `QUARANTINE_SECONDS` (1 h, *inside that group only* — a node can be bad for
   Google and fine for GitHub) and try the next candidate (max 2 per run). If every
-  candidate fails, revert the selector to its previous value and notify at most
-  once per 30 min.
+  candidate fails, revert to the previous selector and retry silently.
 - **Subscription health is reported too** (`NOTICE 订阅 ...`): expiry and ≥85% quota are
-  printed every run and notified once a day. Green nodes on a single expiring line are
+  reported once per provider and condition until cleared. Green nodes on a single expiring line are
   still a single expiring line — no selector can add bandwidth.
 - **Periodic verification**: the current exit is re-probed every
   `verify_interval_s` (120 s for `AI专线`, 180 s for `节点列表`), not every 10 s —

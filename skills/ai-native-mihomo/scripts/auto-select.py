@@ -24,7 +24,7 @@
 多机场热备（狡兔三窟）：
   2026-09-28 快车（主线）整体挂掉：机场域名都解析不出来了，46 个节点全超时。
   有备线 provider 在，出口会自动落到绿树上，人不用管。两家都挂时才会 ERROR，
-  而且报错前先刷健康检查、再强制重拉订阅，最后才 notify-send 叫人。
+  而且报错前先刷健康检查、再强制重拉订阅，失败后静默退避，故障详情留在日志。
 
 多组托管（2026-12-12）：
   `节点列表` 是一个组，`AI专线` 是另一个组：Google/OpenAI 域名按规则单独走
@@ -79,7 +79,6 @@ PROBE_TIMEOUT = 3000  # ms；脚本自己探测单点时的超时
 FRESHNESS = 150  # s；history 超过这么久没刷新就当过期，不再采信
 COOLDOWN = 300  # s；切换后的冷却期，抑制节点抖动导致的反复横跳
 PROBE_BUDGET = 90  # s；健康数据整体缺失时逐个实测的总预算，防止跑过头
-NOTIFY_INTERVAL = 1800  # s；全挂报警的最小间隔，避免每分钟刷屏
 EXIT_PROBE_TIMEOUT = 4.0  # s；经本机代理端口验出口，超时即认为这个出口此刻不能用
 AVOID_SECONDS = 600  # s；刚被判定失败/很慢的节点，这么久内不再当候选（防止跳回同一个坏节点）
 NODE_MS_TTL = 3600  # s；节点“真连耗时”记忆的有效期，过期的就当没测过
@@ -306,35 +305,20 @@ def _ingest(health, owner, name, obj, provider):
     owner[name] = provider
 
 
-def real_providers():
-    """真正的订阅 provider（HTTP/File）；跳过每组的 Compatible 影子 provider，
-    那只是内联节点的只读副本，混进来会重复计数。"""
-    try:
-        data = api("/providers/proxies")
-    except Exception:
-        return []
-    return [
-        name
-        for name, v in (data.get("providers") or {}).items()
-        if (v or {}).get("vehicleType") not in (None, "Compatible")
-    ]
-
-
 def collect(providers):
-    """一次快照：全部组、健康表、归属表。"""
+    """内核两次读取得到内联节点、订阅节点、延迟历史和配额。刷新后重取快照。"""
     proxies = api("/proxies")["proxies"]
+    snapshot = api("/providers/proxies")["providers"]
+    providers.clear()
+    providers.update({name: data for name, data in snapshot.items()
+                      if data.get("vehicleType") not in (None, "Compatible")})
     health, owner = {}, {}
     for name, obj in proxies.items():
-        if obj.get("all") is not None:
-            continue  # 组本身不是节点
-        _ingest(health, owner, name, obj, "")
-    for p in providers:
-        try:
-            data = api("/providers/proxies/" + q(p))
-        except Exception:
-            continue
+        if obj.get("all") is None:
+            _ingest(health, owner, name, obj, "")
+    for name, data in providers.items():
         for node in data.get("proxies") or []:
-            _ingest(health, owner, node.get("name"), node, p)
+            _ingest(health, owner, node.get("name"), node, name)
     return proxies, health, owner
 
 
@@ -352,7 +336,7 @@ def fresh_delay(health, name, now_ts):
     return d if isinstance(d, int) and 0 < d <= MAX_DELAY else None
 
 
-def subscription_alert(name, info, now_ts=None) -> str | None:
+def subscription_issues(info, now_ts=None):
     """一家订阅的“还能不能用”提示：过期、或流量快到顶。
 
     为什么这件事不该只靠节点健康检查：lvshu 2026-11-07 过期、paopao 2026-12-07
@@ -360,31 +344,52 @@ def subscription_alert(name, info, now_ts=None) -> str | None:
     换节点救不了带宽，只能叫人续费/换机场。
     """
     if not isinstance(info, dict) or not info:
-        return None
+        return {}
     now_ts = time.time() if now_ts is None else now_ts
-    out = []
+    out = {}
     expire = info.get("Expire")
     if isinstance(expire, (int, float)) and 0 < expire < now_ts:
-        days = int((now_ts - expire) // 86400)
-        out.append(f"已过期 {days} 天" if days else "已过期")
+        out["expired"] = "已过期"
     total = info.get("Total")
     used = (info.get("Upload") or 0) + (info.get("Download") or 0)
     if isinstance(total, (int, float)) and total > 0:
         pct = used / total * 100
         if pct >= 85:
-            out.append(f"流量已用 {pct:.0f}%")
-    return f"{name}: " + "，".join(out) if out else None
-
-
-def provider_subscriptions(providers):
-    """各家订阅的流量/到期信息 → {name: info}（mihomo 缓存了订阅响应头）。"""
-    out = {}
-    for name in providers:
-        try:
-            out[name] = (api(f"/providers/proxies/{q(name)}") or {}).get("subscriptionInfo") or {}
-        except Exception:
-            continue
+            out["quota"] = f"流量已用 {pct:.0f}%"
     return out
+
+
+def subscription_alert(name, info, now_ts=None):
+    issues = subscription_issues(info, now_ts)
+    return f"{name}: " + "，".join(issues.values()) if issues else None
+
+
+def check_subscriptions(state, providers):
+    # 健康快照可能暂时缺头。有字段并已确认清除后，下次再超限才重新提醒。
+    records = state.setdefault("subscriptions", {})
+    changed = False
+    notices = []
+    for name, data in providers.items():
+        info = data.get("subscriptionInfo")
+        if not isinstance(info, dict) or not info or not (info.get("Expire") or info.get("Total")):
+            continue
+        old = records.get(name, {})
+        old_issues = old.get("issues") if isinstance(old.get("issues"), dict) else {}
+        issues = subscription_issues(info)
+        if old.get("issues") is None and old.get("alert"):
+            for key, field in (("expired", "Expire"), ("quota", "Total")):
+                if field in info and key in subscription_issues({field: info[field]}):
+                    issues.setdefault(key, old_issues.get(key, "待确认"))
+        if issues == old_issues:
+            continue
+        changed = True
+        records[name] = {"issues": issues, "alert": f"{name}: " + "，".join(issues.values()) if issues else None}
+        if issues.keys() - old_issues.keys():
+            notices.append(records[name]["alert"])
+    if changed:
+        save_state(state)
+    if notices and not DRY_RUN:
+        notify_send("mihomo 订阅需要处理", "；".join(notices))
 
 
 def mixed_port() -> int:
@@ -491,8 +496,12 @@ def verify_confirmed(urls, timeout, max_ms=None) -> tuple:
             break
         if time.monotonic() >= deadline:
             break
+        if offline():
+            raise NetworkUnavailable
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
         ok, why, ms = verify_targets(urls, timeout, deadline, max_ms)
+    if not ok and offline():
+        raise NetworkUnavailable
     return ok, why, ms
 
 
@@ -595,14 +604,10 @@ def notify_send(title, body):
         pass
 
 
-def notify(state, group, title, body):
-    """故障桌面提醒：同一组的故障半小时内只提醒一次。"""
-    bucket = group_state(state, group)
-    if time.time() - float(bucket.get("notified_at", 0) or 0) < NOTIFY_INTERVAL:
-        return
-    bucket["notified_at"] = time.time()
-    save_state(state)
-    notify_send(title, body)
+def record_retry(bucket):
+    failures = min(5, int(bucket.get("failures", 0)) + 1)
+    bucket["failures"] = failures
+    bucket["retry_at"] = time.time() + min(300, 30 * 2 ** (failures - 1))
 
 
 def _avoid(state, group, name, seconds, now=None):
@@ -700,23 +705,20 @@ def ladder(providers, members, health, owner, now_ts):
     return None, None
 
 
-def resync(providers, members):
-    """灾难自救阶梯：刷健康检查 → 强制重拉订阅，每步之后重新评估这个组。"""
-    for step in ("healthcheck", "provider-update"):
-        for p in providers:
-            refresh_provider(p) if step == "healthcheck" else update_provider(p)
-        time.sleep(2)
-        try:
-            _, health, owner = collect(providers)
-        except Exception:
-            continue
-        now_ts = time.time()
-        best, delay = pick_fresh(members, health, owner, now_ts)
-        if best is None:
-            best, delay = ladder(providers, members, health, owner, now_ts)
-        if best is not None:
-            return best, delay, step
-    return None, None, None
+def resync(providers, members, state):
+    """ladder 已经刷新过健康。多个组共享一次订阅更新，持续失败时最多每小时一次。"""
+    now = time.time()
+    if offline():
+        raise NetworkUnavailable
+    if not providers or DRY_RUN or now - state.get("provider_update_at", 0) < 3600:
+        return None, None
+    state["provider_update_at"] = now
+    save_state(state)
+    for name in providers:
+        update_provider(name)
+    time.sleep(2)
+    _, health, owner = collect(providers)
+    return pick_fresh(members, health, owner, time.time())
 
 
 # ── 单组决策 ─────────────────────────────────────────────────────────────
@@ -742,6 +744,8 @@ class Target:
         self.avoid = active_avoid(state, self.group, self.now)
 
     def mark_ok(self):
+        self.bucket.pop("failures", None)
+        self.bucket.pop("retry_at", None)
         self.bucket.update({"last_ok": self.now, "nodes": len(self.members),
                             "target": self.current, "current": self.current})
         self.bucket.pop("error", None)
@@ -799,7 +803,12 @@ class Target:
             self.note_switch(candidate)
             print(f"SWITCH {self.current or '(none)'} -> {candidate} ({delay}ms) —— {reason}")
             return 0
-        ok, why, ms = verify_confirmed(self.verify, self.verify_timeout, self.verify_max_ms)
+        try:
+            ok, why, ms = verify_confirmed(self.verify, self.verify_timeout, self.verify_max_ms)
+        except NetworkUnavailable:
+            if self.current:
+                put_selector(self.group, self.current)
+            raise
         if ok:
             self.remember_ms(candidate, ms)
             self.note_switch(candidate)
@@ -824,9 +833,7 @@ class Target:
                             "nodes": len(self.members)})
         save_state(self.state)
         print(f"ERROR [{self.group}] 没有任何健康节点可用"
-              f"（{len(self.members)} 个节点全部不可用，已尝试刷新订阅）", file=sys.stderr)
-        notify(self.state, self.group, f"mihomo 出口全挂：{self.group}",
-               f"{len(self.members)} 个节点全部不可用，已尝试刷新订阅。")
+              f"（{len(self.members)} 个节点，等待重新检查）", file=sys.stderr)
 
 
 def decide(cfg, providers, proxies, health, owner, state) -> int:
@@ -837,8 +844,6 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
         return 1
     if not t.members:
         print(f"ERROR [{t.group}] 组里一个节点都没有（订阅/配置是空的）", file=sys.stderr)
-        notify(state, t.group, "mihomo 出口组是空的",
-               f"{t.group} 没有任何成员，检查订阅是否拉取成功。")
         return 1
 
     # 当前出口的判断，三个读数都算数：
@@ -853,6 +858,8 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
     e2e_ok = bool(t.current) and exit_probe(t.probe_url)
     if e2e_ok:
         cur_alive = True  # 端到端通：以实测为准。缓存里的“死”只是还没刷新。
+    elif offline():
+        raise NetworkUnavailable
     elif t.current:
         if cur_alive:
             slow_exit = True
@@ -867,7 +874,7 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
                 cur_delay = probe(t.current)
             cur_alive = cur_delay is not None
 
-    if t.verify and t.current and (not cur_alive or t.verify_due() or slow_exit):
+    if t.verify and t.current and (not cur_alive or t.verify_due() or slow_exit or t.bucket.get("failures")):
         was_due = t.verify_due()
         ok, why = t.verify_exit()
         if ok:
@@ -882,26 +889,34 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
                 # 这时再撤节点只会换汤不换药。按住到 hold_until，交给人判断。
                 print(f"HOLD  [{t.group}] {t.current} 真连仍不达标，但整条线刚整体失败过一轮"
                       f"（{int(hold_until - t.now)}s 内不再折腾）：{why}")
-            elif cur_alive and was_due and misses < VERIFY_MISS_LIMIT:
-                # 204 通、只是这一轮真连不达标：先记一笔，继续观察。
-                # 机场波动时会把出口甩来甩去，而单次不达标不足以证明它坏了。
-                print(f"VERIFY [{t.group}] {t.current} 本次不达标（第 {misses}/{VERIFY_MISS_LIMIT} 次），"
-                      f"暂不切换：{why}")
+                return 1
+            elif misses < VERIFY_MISS_LIMIT:
+                print(f"VERIFY [{t.group}] {t.current} 本次不达标（第 {misses}/{VERIFY_MISS_LIMIT} 次）：{why}")
+                if t.bucket.get("failures"):
+                    return 1
             else:
                 cur_alive, slow_exit = False, False
                 print(f"VERIFY [{t.group}] {t.current} 真连失败（连续 {misses} 次）：{why}")
 
-    target, target_delay = pick_fresh(t.members, t.health, t.owner, t.now, set(t.avoid),
+    # 出口实测失败时，不能用同一节点旧的绿色历史推翻真实结果。
+    candidates = t.members if cur_alive else [n for n in t.members if n != t.current]
+    if not candidates:
+        return 1
+    target, target_delay = pick_fresh(candidates, t.health, t.owner, t.now, set(t.avoid),
                                        t.bucket.get("node_ms"))
+    if target is None and cur_alive and e2e_ok:
+        # 内核刚启动或测速历史过期时，当前真实请求仍成功，无需批量刷新。
+        t.mark_ok()
+        return 0
     if target is None:
-        target, target_delay = ladder(providers, t.members, t.health, t.owner, t.now)
+        target, target_delay = ladder(providers, candidates, t.health, t.owner, t.now)
 
-    if target is None:  # 真·全挂：先自救，再叫人
-        target, target_delay, step = resync(providers, t.members)
+    if target is None:  # 没有健康记录，给内核和订阅自身的更新留出时间
+        target, target_delay = resync(providers, candidates, state)
         if target is None:
             t.no_exit_error()
             return 1
-        print(f"RECOVER [{t.group}] 自救（{step}）后拿到健康节点")
+        print(f"RECOVER [{t.group}] 更新订阅后拿到健康节点")
         return 0 if t.try_switch(target, target_delay, "全挂自救后接回") == 0 else 1
 
     if target == t.current:
@@ -920,7 +935,8 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
             if code == 0:
                 return 0
             tries += 1
-            target, target_delay = pick_fresh(t.members, t.health, t.owner, t.now, set(t.avoid),
+            candidates.remove(target)
+            target, target_delay = pick_fresh(candidates, t.health, t.owner, t.now, set(t.avoid),
                                        t.bucket.get("node_ms"))
         # 所有候选都过不了验收：退回原来的（至少不比开工前更差）。
         # 不记“上次可用”节点：对带 verify 的组，只有验真过的才算可用，而验真过的
@@ -932,11 +948,7 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
                 put_selector(t.group, original)
                 print(f"RECOVER [{t.group}] 候选全过不了真连验收（线路整体慢？），"
                       f"退回 {original}，{HOLD_AFTER_TOTAL_FAILURE}s 内不再折腾")
-                notify(t.state, t.group, f"mihomo 出口整组不达标：{t.group}",
-                       f"所有候选都无法在 {t.verify_max_ms}ms 内真连成功，"
-                       f"已退回 {original} 并暂停折腾 {HOLD_AFTER_TOTAL_FAILURE // 60} 分钟。"
-                       "如果持续，多半是机场线路整体在抖。")
-                return 0
+                return 1
             except Exception:
                 pass
         t.no_exit_error()
@@ -988,6 +1000,31 @@ def decide(cfg, providers, proxies, health, owner, state) -> int:
     return t.try_switch(target, target_delay, why, revert_to=t.current)
 
 
+class NetworkUnavailable(Exception):
+    """网络在探测期间消失。中止本轮，不把本机故障记到节点上。"""
+
+
+def offline():
+    """只读本机状态。未知时保留原有自愈，不能用代理自己的探测结果判断断网。"""
+    try:
+        def has_route(family):
+            routes = json.loads(subprocess.check_output(
+                ["ip", "-j", family, "route", "show", "table", "main", "default"],
+                stderr=subprocess.DEVNULL, timeout=2))
+            return any(r.get("dev") not in (None, "lo") and "linkdown" not in r.get("flags", [])
+                       and not os.path.exists(f"/sys/class/net/{r['dev']}/tun_flags") for r in routes)
+
+        if not has_route("-4") and not has_route("-6"):
+            return True
+        status = subprocess.check_output(
+            ["nmcli", "-t", "-f", "STATE,CONNECTIVITY", "general"],
+            env={**os.environ, "LC_ALL": "C"}, stderr=subprocess.DEVNULL, timeout=2)
+        state, _, connectivity = status.strip().partition(b":")
+        return state in (b"asleep", b"disconnected", b"connecting", b"disconnecting") or connectivity in (b"none", b"portal")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def main(argv=None):
     global DRY_RUN
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1006,46 +1043,57 @@ def main(argv=None):
         print(f"ERROR 未知参数: {' '.join(argv)}", file=sys.stderr)
         return 2
 
-    lock_fh = open(LOCK_PATH, "w")
-    try:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("OK    另一次运行还在进行，本次跳过")
+    if only and only not in group_names():
+        print(f"ERROR 没有托管组叫 {only}（现有: {', '.join(group_names())}）", file=sys.stderr)
+        return 2
+    if offline():
         return 0
 
-    providers = real_providers()
+    with open(LOCK_PATH, "w") as lock_fh:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("OK    另一次运行还在进行，本次跳过")
+            return 0
+        return run_cycle(only)
+
+
+def run_cycle(only):
+    state = migrate_state(load_state())
+    now = time.time()
+    due = [cfg for cfg in TARGETS if (not only or cfg["group"] == only)
+           and (only or DRY_RUN or group_state(state, cfg["group"]).get("retry_at", 0) <= now)]
+    if not due:
+        return 0
+    providers = {}
     try:
         proxies, health, owner = collect(providers)
     except Exception as exc:
         print(f"ERROR 连不上 mihomo API: {exc}", file=sys.stderr)
+        for cfg in due:
+            record_retry(group_state(state, cfg["group"]))
+        save_state(state)
         return 1
 
-    state = migrate_state(load_state())
-
-    # 订阅层面的提醒（续费/流量），和“节点选哪个”无关：独木桥再绿也只是一条线。
-    subs = provider_subscriptions(providers)
-    alerts = [a for a in (subscription_alert(n, i) for n, i in subs.items()) if a]
-    state["subscriptions"] = {n: {"alert": subscription_alert(n, i)} for n, i in subs.items()}
-    for line in alerts:
-        print(f"NOTICE 订阅 {line}")
-    if alerts and time.time() - float(state.get("sub_notified_at", 0) or 0) > 86400:
-        state["sub_notified_at"] = time.time()
-        save_state(state)
-        notify_send("mihomo 订阅需要处理",
-                    "；".join(alerts) + "。只剩一家在扛时带宽和稳定性都会明显变差。")
+    check_subscriptions(state, providers)
     code = 0
-    for cfg in TARGETS:
-        if only and cfg["group"] != only:
-            continue
+    for cfg in due:
+        bucket = group_state(state, cfg["group"])
         try:
             rc = decide(cfg, providers, proxies, health, owner, state)
-        except Exception as exc:  # 一个组崩了不该拖累另一个组
+        except NetworkUnavailable:
+            return code
+        except Exception as exc:
             print(f"ERROR [{cfg['group']}] 决策异常: {exc}", file=sys.stderr)
             rc = 1
+        if rc:
+            record_retry(bucket)
+            save_state(state)
+        else:
+            bucket.pop("failures", None)
+            bucket.pop("retry_at", None)
+            save_state(state)
         code = code or rc
-    if only and only not in group_names():
-        print(f"ERROR 没有托管组叫 {only}（现有: {', '.join(group_names())}）", file=sys.stderr)
-        return 2
     return code
 
 
