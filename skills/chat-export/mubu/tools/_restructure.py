@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """幕布导出重构：把 8 层深的原始树压成 3 层、9 个桶，并重写图片链接。
 
-输入  ~/thinkerdoerprompter/mubu/manifest.json，正文在同一目录
+输入  ~/thinkerdoerprompter/pre-notes/mubu/manifest.json，正文在同一目录
 输出  内容目录下的 _v2/。没有 raw 的文档不复制 JSON。
 """
 import json

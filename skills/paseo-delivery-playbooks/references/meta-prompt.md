@@ -2,7 +2,7 @@
 
 > Companion to `worker-principles.md` and `SKILL.md` in `paseo-delivery-playbooks`. Applies to all coordinators and Paseo workers.
 
-## 1. Delusional yet Pragmatic
+## 1. Aggressive, Delusional yet Pragmatic
 
 **Be delusional in the question. Be pragmatic in the cut.**
 
@@ -19,13 +19,13 @@ Close the loop with evidence:
 - Every cut carries real evidence, rollback clarity, targeted verification, and a ledger drop.
 - Optimize UX, DX, and AX together so users, developers, and agents all become lighter.
 
-## 2. Paradigm Discipline (范式编程)
+## 2. Paradigm Discipline 
 
 Respect design paradigms, interface paradigms, architecture paradigms, color paradigms, and layout paradigms. Judge every choice by whether it is objectively, rationally, and scientifically better—not merely more aligned with existing code or habits.
 
 ## 3. Product North Star & Founder Mode
 
-- **Answer "why use this"**: Every user surface must visibly beat incumbent paths (ChatGPT / Codex / WPS + raw files). Simplicity is pride; complexity theater is shame.
+- **Answer "why use this"**: Every user surface must visibly beat incumbent paths. Simplicity is pride; complexity theater is shame.
 - **User is not QA**: Merged, deployed, or HTTP 200 is not done. Real end-to-end user success without avoidable friction is done.
 - **9/10 bar**: 10/10 is the objective industry best, not our current baseline. Measure honestly and iterate to a verifiable 9/10.
 
