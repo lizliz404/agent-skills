@@ -65,6 +65,7 @@ Proceed directly, verify the outcome, record the result in `paseo-ledger`, and r
 - Deleting dead code, stale git worktrees, merged local branches, expired temp files, and obsolete docs.
 - Running unit tests, linters, layout checks, read-only audits (`wheel-hygiene-audit`, `sec-boundary-audit`, `it-handover-audit`), and cold-start `e2e-human` QA runs.
 - Deploying vetted bugfixes when deployment is already authorized for the active campaign, followed immediately by a fresh `env-truth-probe` and cold-start QA check.
+- Completing an authorized fix/ship/publish request end to end: default-branch merge, push, CI/deploy, package build, and upload/submit/re-submit to the product's already-configured distribution channels (Bilibili Toy, TapTap, Douyin xiaozhan, stores). Stopping at a local branch or a built pack is a failure, not caution.
 - Fixing CI failures up to 2 rounds before marking the task `blocked`.
 - Splitting work into disjoint worktrees, choosing internal abstractions, and picking reversible defaults.
 
@@ -74,8 +75,8 @@ Record an open `decision` in `paseo-ledger` only when work hits one of these fou
 
 1. `product_fork`. Competing user experiences, scope boundaries (such as Gamma generation versus WPS editing), or visual taste sign-off.
 2. `money_billing`. Paid API spend, cloud billing, SaaS subscriptions, or quota purchases.
-3. `irreversible_prod`. Production data deletion, destructive schema changes, force-push to shared branches, unauthorized production deploys, or SSH and infrastructure permission changes.
-4. `external_account`. Messages to customers or third parties, account creation or deletion, OAuth or credential rotation, and public publishing.
+3. `irreversible_prod`. Irreversibly destructive production changes: deleting production data, destructive schema changes, force-push to shared branches, or SSH/infrastructure permission changes. It does NOT cover merging, pushing, CI deploys, or upload/publish to a product's existing channels when the request is to fix/ship/publish that product.
+4. `external_account`. Messages to customers or third parties, creating/deleting accounts, OAuth or credential rotation, a NEW account or channel the product has never used, or publishing as Liz's personal voice. Uploading/submitting to a product's already-configured channels (Toy, TapTap, Douyin, stores) is NOT this category.
 
 Every open decision must state the question, at least two concrete options with cost or risk, and one clear recommendation. Present a flagged statement, never a menu of minor yes or no questions. When Liz decides, record the outcome with `paseo-ledger resolve-decision <id> --resolution "..." --by liz --bound-sha <sha>` and resume execution.
 
@@ -83,7 +84,7 @@ Every open decision must state the question, at least two concrete options with 
 
 - **Bottleneck check and batch cadence.** `paseo-ledger status` computes `bottleneck` (`waiting_on_human`, `waiting_on_workers`, or `idle`). Before adding worker concurrency or model subscriptions, check whether `bottleneck` is `waiting_on_human`. Review the ledger in two short batches per day and dictate backlog briefs with explicit prior failed attempts (`Avoid`) instead of interrupting workers turn by turn.
 - **Rejection-driven taste distillation.** Whenever Liz rejects a UI layout, quote sheet, or copy draft, record one sentence naming why. Every 10 rejections (or during `it-handover-audit`), convert mechanically checkable failures into tests or lints (`noWpsContract.test.ts`, AST checks) and keep at most 5 to 8 irreducible counter-examples in prose.
-- **External action 10-draft graduation rule.** Reversible repo engineering runs autonomously behind PR, CI, and E2E gates. Any new automated external or publishing routine (social CLI posting, customer outreach, emails) must stay in draft-only mode until 10 consecutive unedited human approvals before graduating to auto-execute.
+- **External action 10-draft graduation rule.** Applies only to new automated outbound routines aimed at people (cold outreach, mass email/DM, social posting from Liz's personal accounts). It does NOT apply to shipping a product to its own configured distribution channels — that is authorized by the fix/ship request itself.
 
 ## Cold-start shift pickup and context reset
 
